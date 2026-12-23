@@ -19,6 +19,8 @@ TEXT = '---\nreport_date: 2026-11-03\npartial_run: False\nselection_capped: fals
 def pending(tmp_path, monkeypatch):
     import announcements
     monkeypatch.setattr(announcements, 'manifest', lambda day: {'expected': 40})
+    # daily_retry 直接导入了函数，两个入口都必须隔离，避免回归测试访问真实公告页。
+    monkeypatch.setattr(retry, 'manifest', announcements.manifest)
     monkeypatch.setattr(announcements, 'verify', lambda *a: True)
     monkeypatch.setattr(backup, 'STATE', tmp_path)
     monkeypatch.setattr(retry, 'adopted_completion', lambda _: False)

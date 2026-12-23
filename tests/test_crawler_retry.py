@@ -2,6 +2,8 @@
 
 import os
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
@@ -13,7 +15,9 @@ def test_fetch_arxiv_response_retries_on_503():
     bad = Mock(status_code=503)
     good = Mock(status_code=200)
 
-    with patch("crawler.requests.get", side_effect=[bad, bad, good]) as mocked_get, \
+    # 模拟的网络请求不能改动真实日报的限流时间。
+    with TemporaryDirectory() as tmp, patch("arxiv_http.STATE", Path(tmp)), \
+         patch("crawler.requests.get", side_effect=[bad, bad, good]) as mocked_get, \
          patch("crawler.time.sleep"):
         response = _fetch_arxiv_response("https://export.arxiv.org/api/query?test=1", max_retries=4, timeout=5)
 

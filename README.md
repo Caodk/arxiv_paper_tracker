@@ -1,12 +1,14 @@
 # ArXiv 论文追踪与分析器
 
-一个用于追踪、筛选、翻译和分析 arXiv 论文的自动化工具。项目支持多家兼容 OpenAI 风格接口的模型服务商，能够区分重点论文与次重点论文，并把结果写入 Markdown、发送邮件、上传到 GitHub Actions Artifacts。
+按数学公告日追踪有限元、多尺度方法与 PDE 的新论文，支持本地关注作者、两级 AI 筛选、Markdown 导读、邮件和博客。
+
+**[数学日报使用指南](docs/DAILY_MATH.md)** 包含 GitHub 设置、[个人作者名单](tracked_authors.json)的填法、只核对名单与中断补跑。
 
 ## 核心能力
 
-- 按类别和日期范围抓取 arXiv 论文
+- 默认按 `math.NA` 和 `math.AP` 官方公告日取 ID，合并交叉列示，再按每批 100 篇获取元数据
 - 用 AI 做主题分类：重点关注、了解领域、不相关
-- 对重点论文提取 PDF 并生成完整中文分析
+- 对重点论文提取指定范围的 PDF 并生成中文导读，默认前 10 页，按实际读到的页码标注
 - 对次重点论文生成标题和摘要翻译
 - 完整分析优先走 `LiteLLM + Instructor + Pydantic` 的结构化输出
 - 可选启用 reasoning/thinking 模式，并在不支持时自动回退
@@ -40,11 +42,12 @@ cd arxiv_paper_tracker
 cp .env.example .env
 ```
 
-3. 编辑 `.env`，至少填写你要使用的 AI 提供商密钥和邮件配置
+3. 正式分析时配置所选 AI 提供商的密钥。只核对公告无需密钥，邮件按需配置。
 
 4. 本地运行
 
 ```bash
+python src/main.py --check-list
 python src/main.py
 ```
 
@@ -55,8 +58,8 @@ Fork 后给同学使用的简明配置说明见 `docs/FORK_SETUP.md`，包含本
 ### AI 基础配置
 
 ```bash
-AI_PROVIDER=qwen
-AI_MODEL=qwen-turbo
+AI_PROVIDER=deepseek
+AI_MODEL=deepseek-v4-flash
 ```
 
 支持的 provider：
@@ -113,15 +116,17 @@ cleanup 只接收两类输入：
 ### ArXiv 与性能配置
 
 ```bash
-ARXIV_CATEGORIES=math.AP
-MAX_PAPERS=50
-SEARCH_DAYS=5
+ARXIV_CATEGORIES=math.NA,math.AP
+MAX_PAPERS=150
+SEARCH_DAYS=2
 MAX_THREADS=5
 PRIORITY_ANALYSIS_DELAY=3
 SECONDARY_ANALYSIS_DELAY=2
 AI_REQUEST_TIMEOUT=120
 ANALYSIS_REQUEST_TIMEOUT=600
 ```
+
+公告模式处理两个分类的完整并集。`MAX_PAPERS` 仅限制兼容检索，`SEARCH_DAYS` 仅供旧自动窗口使用。新增或删除名单无需更新主题词。`MAX_THREADS` 控制 AI 任务并发，arXiv 请求统一串行。
 
 `AI_REQUEST_TIMEOUT` 用于分类和翻译等普通请求；`ANALYSIS_REQUEST_TIMEOUT` 只用于完整 PDF 分析的结构化主路径及其文本回退路径。
 
@@ -176,7 +181,7 @@ EMAIL_SUBJECT_PREFIX=ArXiv论文分析报告
 - `SECONDARY_ANALYSIS_DELAY`
 - `EMAIL_SUBJECT_PREFIX`
 
-工作流文件位于 `.github/workflows/daily_paper_analysis.yml`。
+工作流 `.github/workflows/daily_paper_analysis.yml` 每天北京时间 10:40 启动主任务。12:00、18:00、次日 00:00 和 06:00 检查同一期进度，只补未完成的工作。手动运行时填写公告日 `report_date`，默认 `check_only` 只核对名单，取消勾选才会正式处理。详见[指定日期补跑、状态和邮件提醒](docs/DAILY_MATH.md#自动检查与补跑)。
 
 如果 fork 用户要把报告推送到自己的指定仓库，额外配置：
 
@@ -190,6 +195,8 @@ EMAIL_SUBJECT_PREFIX=ArXiv论文分析报告
 
 ```bash
 python src/main.py
+python src/main.py --announcement-date 2026-12-22 --check-list
+python src/main.py --announcement-date 2026-12-22 --no-email
 python src/main.py --date 2026-04-01
 python src/main.py --date 2026-04-01:2026-04-03
 python src/main.py --thinking
@@ -229,7 +236,9 @@ python src/main.py --clear-cache translation
 
 ### 批量模式
 
-- `results/arxiv_analysis_YYYY-MM-DD_HH-MM-SS.md`
+- `results/arxiv_analysis_YYYY-MM-DD.md` 按公告日命名，只有完整报告才发布。
+- `results/arxiv_analysis_checkpoint.md` 是诊断检查点。
+- `--date` 手动投稿时间检索保留 `results/arxiv_analysis_YYYY-MM-DD_HH-MM-SS.md`。
 
 ### 单论文模式
 
@@ -272,6 +281,7 @@ python src/main.py --clear-cache translation
 运行全量测试：
 
 ```bash
+python -m pip install pytest
 python -m pytest tests -q
 ```
 

@@ -74,11 +74,11 @@ EMAIL_TO=receiver@example.com
 常用论文筛选配置：
 
 ```bash
-ARXIV_CATEGORIES=math.AP
-MAX_PAPERS=50
-SEARCH_DAYS=3
-PRIORITY_TOPICS=Navier-Stokes方程|Euler方程|湍流
-SECONDARY_TOPICS=色散偏微分方程|调和分析|椭圆偏微分方程
+ARXIV_CATEGORIES=math.NA,math.AP
+MAX_PAPERS=150
+SEARCH_DAYS=2
+PRIORITY_TOPICS=Maxwell方程|Helmholtz方程|多尺度方法|广义多尺度有限元方法|局部正交分解|LOD|均匀化理论|污染效应|色散分析|广义有限元|扩展有限元|电磁|界面问题|角点奇性|裂纹扩散
+SECONDARY_TOPICS=有限元外微分|Helmholtz分解|离散De Rham|旋度|散度|曲面偏微分方程数值解|Trefftz方法|间断有限元|高波数|高对比|保结构|PINN|算子学习
 ```
 
 ## 3. 本地分析单篇文献
@@ -154,11 +154,11 @@ AI_MODEL=qwen-plus
 论文范围：
 
 ```text
-ARXIV_CATEGORIES=math.AP
-MAX_PAPERS=50
-SEARCH_DAYS=3
-PRIORITY_TOPICS=Navier-Stokes方程|Euler方程|湍流
-SECONDARY_TOPICS=色散偏微分方程|调和分析|椭圆偏微分方程
+ARXIV_CATEGORIES=math.NA,math.AP
+MAX_PAPERS=150
+SEARCH_DAYS=2
+PRIORITY_TOPICS=Maxwell方程|Helmholtz方程|多尺度方法|广义多尺度有限元方法|局部正交分解|LOD|均匀化理论|污染效应|色散分析|广义有限元|扩展有限元|电磁|界面问题|角点奇性|裂纹扩散
+SECONDARY_TOPICS=有限元外微分|Helmholtz分解|离散De Rham|旋度|散度|曲面偏微分方程数值解|Trefftz方法|间断有限元|高波数|高对比|保结构|PINN|算子学习
 ```
 
 报告推送目标：
@@ -183,11 +183,13 @@ REPORT_TARGET_PATH=content/report
 
 `Actions -> Daily Paper Analysis -> Run workflow`
 
-运行完成后检查三处：
+默认勾选 `check_only` 时只核对公告和作者命中。正式补跑请填写 `report_date`（例如 `2026-12-22`），取消勾选 `check_only`。每日 10:40 的主任务之后，12:00、18:00、次日 00:00 和 06:00 会检查同一期。详见[数学日报使用指南](DAILY_MATH.md#自动检查与补跑)。
 
-- `Summary` 页面是否成功
-- `Artifacts` 里是否有 `arxiv-analysis-results-*`
-- 目标仓库的 `REPORT_TARGET_PATH` 目录下是否出现新的 `.md` 报告
+正式运行后检查以下内容
+
+- `Summary` 的“数学日报”中，目标日期、状态、合计与完成篇数是否符合预期
+- 生成报告的那次运行是否有 `arxiv-analysis-results-*` 和 `tracker-progress-*` 工件，后续无变化的检查沿用原工件
+- 配置博客时核对 `REPORT_TARGET_PATH` 中的同日报告，配置邮件时核对收件箱。失败告警复用同一组 SMTP 设置
 
 ## 6. 常见问题
 
@@ -207,4 +209,4 @@ REPORT_TARGET_PATH
 REPORT_PUSH_TOKEN
 ```
 
-如果周末没有报告，这是正常情况：当前爬取逻辑会在周六、周日跳过。
+周末和登记停刊日跳过当日公告。周六凌晨的两轮检查仍会补周五未完成的部分。

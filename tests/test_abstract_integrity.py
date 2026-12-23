@@ -86,6 +86,19 @@ def test_math_protection_handles_display_inline_and_escaped_dollar():
 
 def test_old_translation_cache_is_not_reused():
     paper = SimpleNamespace(title="SQG", summary="A theorem.", get_short_id=lambda: "sqg")
-    with patch("translator.get_cached_translation", return_value="valid new cache") as get_cache:
-        assert translator.translate_abstract_with_deepseek(paper) == "valid new cache"
+    # 命中新版键也要有完整标题和摘要，格式不完整时应当重新翻译。
+    valid = "**中文标题**: SQG 方程\n\n**摘要翻译**: 一个定理。"
+    with patch("translator.get_cached_translation", return_value=valid) as get_cache, \
+         patch("translator.get_ai_client", side_effect=AssertionError("缓存命中不能请求模型")):
+        assert translator.translate_abstract_with_deepseek(paper) == valid
     assert get_cache.call_args.args == ("sqg:translation_v2_verbatim_math",)
+
+def test_invalid_translation_cache_does_not_block_recovery():
+    paper = SimpleNamespace(title="SQG", summary="A theorem.", get_short_id=lambda: "sqg")
+    valid = translator.StructuredAbstractTranslation(chinese_title="SQG 方程", abstract_translation="一个定理。")
+    with patch("translator.get_cached_translation", return_value="**中文标题**: 缺失摘要"), \
+         patch("translator.get_ai_client") as client, patch("translator.cache_translation") as save:
+        client.return_value.structured_chat_completion_with_usage.return_value = (valid, {})
+        result = translator.translate_abstract_with_deepseek(paper)
+        assert translator.valid_translation(result)
+        save.assert_called_once()

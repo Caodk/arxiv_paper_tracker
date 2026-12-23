@@ -5,11 +5,24 @@ import logging
 import random
 import re
 import time
+import tempfile
+import requests
+import os
+
+from arxiv_http import RateLimited
+from author_store import author_label
+from analyzer import PDF_LOCK, check_pdf_header, pdf_scope
 from pathlib import Path
 
 from analyzer import extract_analysis_title, render_analysis_body
 from config import AI_MODEL, RESULTS_DIR
-from translator import translate_abstract_with_deepseek
+import translator
+
+
+def translate_abstract_with_deepseek(*args, **kwargs):
+    # 兼容单篇及旧入口的动态翻译，批处理在每篇任务中准备译文。
+    return translator.translate_abstract_with_deepseek(*args, **kwargs)
+
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +67,19 @@ def _split_priority_entry(entry):
     if len(entry) >= 3 and isinstance(entry[2], dict):
         return entry[0], entry[1], entry[2]
     return entry[0], entry[1], {}
+
+
+def _write_scope(f, meta):
+    scope = pdf_scope(meta)
+    if scope:
+        f.write(f"**PDF 实读页**: {scope}\n\n")
+
+
+def _write_watch(f, paper):
+    label = author_label(paper)
+    if label:
+        f.write(f"**⭐ 关注作者**: {label}\n\n")
+
 
 
 def _analysis_metadata_lines(analysis_meta, ai_model):
@@ -167,6 +193,7 @@ def write_single_analysis(
         f.write("---\n")
         _write_analysis_audit_comment(f, analysis_meta or {}, AI_MODEL, usage or {})
         f.write(f"# {chinese_title if chinese_title else title}\n")
+        _write_scope(f, analysis_meta)
         if chinese_title != title:
             f.write(f"{title}\n\n")
         f.write(f"**作者**: {', '.join(author_names)}\n\n")
@@ -217,6 +244,7 @@ def write_pdf_analysis(
         f.write("---\n\n")
         _write_analysis_audit_comment(f, analysis_meta or {}, AI_MODEL, usage or {})
         f.write(f"# {chinese_title}\n\n")
+        _write_scope(f, analysis_meta)
         f.write(f"{analysis_body}\n")
 
     logger.info("PDF 分析结果已写入 %s", md_file.absolute())
@@ -229,6 +257,12 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
     time_str = today.strftime("%H-%M-%S")
     datetime_str = today.strftime("%Y-%m-%d %H:%M:%S")
     run_meta = run_meta or {}
+    today = run_meta.get("generated_at", today)
+    report_day = today
+    if run_meta.get("report_date"):
+        report_day = datetime.datetime.fromisoformat(run_meta["report_date"])
+        # 补跑仍归回原公告日，实际生成时刻单列。
+        datetime_str = report_day.strftime("%Y-%m-%d 00:00:00")
 
     if filename:
         conclusion_file = RESULTS_DIR / filename
@@ -240,7 +274,7 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
 
     with open(conclusion_file, "w", encoding="utf-8") as f:
         f.write("---\n")
-        f.write(f"title: \"{today.strftime('%Y年%m月%d日')}论文分析\"\n")
+        f.write(f"title: \"{report_day.strftime('%Y年%m月%d日')}论文分析\"\n")
         f.write(f"date: {datetime_str}\n")
         f.write(f"description: 共有 {len(priority_analyses)} 篇重点关注论文, {len(secondary_analyses)} 篇论文可以了解")
         if irrelevant_papers:
@@ -248,6 +282,10 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
         f.write(f"\nai_model: {AI_MODEL}\n")
         if run_meta:
             f.write(f"partial_run: {bool(run_meta.get('partial_run'))}\n")
+            if run_meta.get("report_date"):
+                f.write(f"report_date: {run_meta['report_date']}\n")
+                f.write(f"announcement_sha256: {run_meta['announcement_sha256']}\n")
+                f.write("selection_capped: false\n")
             if run_meta.get("total_papers") is not None:
                 f.write(f"total_papers: {run_meta.get('total_papers')}\n")
             if run_meta.get("completed_papers") is not None:
@@ -256,6 +294,9 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
                 f.write(f"skipped_papers: {run_meta.get('skipped_papers')}\n")
         f.write("---\n\n")
         f.write(f"**生成时间**: {today.strftime('%Y年%m月%d日 %H:%M:%S')}\n\n")
+        if run_meta.get("report_date"):
+            counts = "、".join(f"{cat} {n} 篇" for cat, n in run_meta["counts"].items())
+            f.write(f"**公告日**: {run_meta['report_date']}（{counts}，去重后 {run_meta['total_papers']} 篇）\n\n")
         if run_meta:
             status = "部分完成" if run_meta.get("partial_run") else "完成"
             f.write(f"**运行状态**: {status}\n\n")
@@ -278,7 +319,9 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
                 author_names = [author.name for author in paper.authors]
                 title = re.sub(r"\s+", " ", paper.title).strip()
 
-                translation = translate_abstract_with_deepseek(paper, translate_title_only=False, use_cache=True)
+                translation = getattr(paper, "abstract_translation", None)
+                if translation is None:
+                    translation = translate_abstract_with_deepseek(paper, translate_title_only=False, use_cache=True)
                 chinese_title = _resolve_priority_title(title, analysis, translation)
                 analysis_body = _strip_analysis_heading(analysis)
                 abstract_translation = _extract_abstract_translation(translation)
@@ -289,8 +332,10 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
                     f.write(f"{title}\n\n")
 
                 f.write(f"**作者**: {', '.join(author_names)}\n\n")
+                _write_watch(f, paper)
+                _write_scope(f, analysis_meta)
                 f.write(f"**类别**: {', '.join(paper.categories)}\n\n")
-                f.write(f"**发布日期**: {paper.published.strftime('%Y-%m-%d')}\n\n")
+                f.write(f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n\n")
                 f.write(f"**arXiv ID**: {paper.get_short_id()}\n\n")
                 if abstract_translation:
                     f.write(f"**摘要翻译**: {abstract_translation}\n\n")
@@ -314,8 +359,9 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
                     f.write(f"**{title}**\n\n")
 
                 f.write(f"**作者**: {', '.join(author_names)}\n\n")
+                _write_watch(f, paper)
                 f.write(f"**类别**: {', '.join(paper.categories)}\n\n")
-                f.write(f"**发布日期**: {paper.published.strftime('%Y-%m-%d')}\n\n")
+                f.write(f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n\n")
                 f.write(f"**arXiv ID**: {paper.get_short_id()}\n\n")
                 f.write(f"**链接**: {paper.entry_id}\n\n")
                 f.write(f"### 摘要翻译\n\n{translation}\n\n")
@@ -333,8 +379,9 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
                     f.write(f"**{title}**\n\n")
 
                 f.write(f"**作者**: {', '.join(author_names)}\n\n")
+                _write_watch(f, paper)
                 f.write(f"**类别**: {', '.join(paper.categories)}\n\n")
-                f.write(f"**发布日期**: {paper.published.strftime('%Y-%m-%d')}\n\n")
+                f.write(f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n\n")
                 f.write(f"**arXiv ID**: {paper.get_short_id()}\n\n")
                 f.write(f"**链接**: {paper.entry_id}\n\n")
                 f.write(f"**摘要**: {paper.summary}\n\n")
@@ -344,10 +391,18 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
     return conclusion_file
 
 
+# 记录本进程创建的唯一文件，拒绝删除外部传入的用户原件。
+_OWNED_PDFS = set()
+
+
 def delete_pdf(pdf_path):
+    pdf_path = Path(pdf_path)
+    if pdf_path not in _OWNED_PDFS:
+        return
     try:
         if pdf_path.exists():
             pdf_path.unlink()
+            _OWNED_PDFS.discard(pdf_path)
             logger.info("已删除PDF文件: %s", pdf_path)
         else:
             logger.info("PDF文件不存在，无需删除: %s", pdf_path)
@@ -357,24 +412,36 @@ def delete_pdf(pdf_path):
 
 def download_paper(paper, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = output_dir / f"{paper.get_short_id().replace('/', '_')}.pdf"
-
-    if pdf_path.exists():
-        logger.info("论文已下载: %s", pdf_path)
-        return pdf_path
+    # 不依赖文件名推断归属，用户的同名 PDF 既不覆盖也不参与清理。
+    fd, filename = tempfile.mkstemp(prefix="tracker-", suffix=".pdf", dir=output_dir)
+    os.close(fd)
+    pdf_path = Path(filename)
+    _OWNED_PDFS.add(pdf_path)
 
     max_retries = 3
     for attempt in range(max_retries):
         try:
             logger.info("正在下载 (尝试 %s/%s): %s", attempt + 1, max_retries, paper.title)
             paper.download_pdf(str(pdf_path))
+            check_pdf_header(pdf_path)
+            # 防止下载截断或服务端以 200 响应错误页。
+            import pymupdf
+            with PDF_LOCK, pymupdf.open(pdf_path) as document:
+                if not document.is_pdf or not len(document) or document.needs_pass:
+                    raise ValueError("下载的 PDF 无法读取")
             logger.info("已下载到 %s", pdf_path)
             return pdf_path
+        except RateLimited:
+            delete_pdf(pdf_path)
+            raise
         except Exception as e:
-            if attempt < max_retries - 1:
+            # requests 的异常也属于 OSError，网络层已经处理过重试，禁止外层重复请求 404。
+            if (attempt < max_retries - 1 and isinstance(e, (OSError, ValueError))
+                    and not isinstance(e, requests.RequestException)):
                 wait_time = (attempt + 1) * 5 + random.uniform(0, 2)
                 logger.warning("下载论文失败 %s: %s。将在 %.1fs 后重试...", paper.title, str(e), wait_time)
                 time.sleep(wait_time)
             else:
-                logger.error("下载论文在 %s 次尝试后仍然失败 %s: %s", max_retries, paper.title, str(e))
+                logger.error("下载论文在 %s 次尝试后仍然失败 %s: %s", attempt + 1, paper.title, str(e))
+                delete_pdf(pdf_path)
                 return None

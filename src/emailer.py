@@ -4,12 +4,13 @@ import datetime
 import html as html_mod
 import logging
 import re
-import smtplib
+from mail_transport import DeliveryUnknown, deliver
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from jinja2 import Template
 
-from analyzer import extract_analysis_title, render_analysis_body
+from analyzer import extract_analysis_title, render_analysis_body, pdf_scope
+from author_store import author_label
 
 
 def _esc(text):
@@ -47,8 +48,8 @@ def _format_analysis_audit_comment(analysis_meta):
 
 def format_email_content(priority_analyses, secondary_analyses, irrelevant_papers=None, run_meta=None):
     """格式化邮件内容，包含三种类型的论文"""
-    today = datetime.datetime.now().strftime('%Y-%m-%d')
     run_meta = run_meta or {}
+    today = run_meta.get("report_date") or datetime.datetime.now().strftime('%Y-%m-%d')
     
     content = f"## arXiv论文分析报告 ({today})\n\n"
     if run_meta:
@@ -82,8 +83,12 @@ def format_email_content(priority_analyses, secondary_analyses, irrelevant_paper
                 content += f"**{esc_title}**\n\n"
 
             content += f"**作者**: {', '.join(author_names)}\n"
+            if author_label(paper):
+                content += f"**⭐ 关注作者**: {_esc(author_label(paper))}\n"
+            if pdf_scope(analysis_meta):
+                content += f"**PDF 实读页**: {_esc(pdf_scope(analysis_meta))}\n"
             content += f"**类别**: {', '.join(_esc(c) for c in paper.categories)}\n"
-            content += f"**发布日期**: {paper.published.strftime('%Y-%m-%d')}\n"
+            content += f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n"
             content += f"**链接**: {paper.entry_id}\n\n"
             content += _format_analysis_audit_comment(analysis_meta)
             content += f"{analysis_body}\n\n"
@@ -102,8 +107,10 @@ def format_email_content(priority_analyses, secondary_analyses, irrelevant_paper
                 content += f"**{esc_title}**\n\n"
 
             content += f"**作者**: {', '.join(author_names)}\n"
+            if author_label(paper):
+                content += f"**⭐ 关注作者**: {_esc(author_label(paper))}\n"
             content += f"**类别**: {', '.join(_esc(c) for c in paper.categories)}\n"
-            content += f"**发布日期**: {paper.published.strftime('%Y-%m-%d')}\n"
+            content += f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n"
             content += f"**链接**: {paper.entry_id}\n\n"
             content += f"{translation}\n\n"
             content += "---\n\n"
@@ -121,26 +128,34 @@ def format_email_content(priority_analyses, secondary_analyses, irrelevant_paper
                 content += f"**{esc_title}**\n\n"
 
             content += f"**作者**: {', '.join(author_names)}\n"
+            if author_label(paper):
+                content += f"**⭐ 关注作者**: {_esc(author_label(paper))}\n"
             content += f"**类别**: {', '.join(_esc(c) for c in paper.categories)}\n"
-            content += f"**发布日期**: {paper.published.strftime('%Y-%m-%d')}\n"
+            content += f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n"
             content += f"**链接**: {paper.entry_id}\n\n"
             content += f"**摘要**: {_esc(paper.summary)}\n\n"
             content += "---\n\n"
     
     return content
 
-def send_email(content, attachment_path=None):
+def send_email(content, attachment_path=None, report_date=None):
     """发送邮件，支持QQ邮箱，改进错误处理，优化字体样式，支持附件"""
-    if not all([SMTP_SERVER, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, EMAIL_FROM]) or not EMAIL_TO:
+    if not any((SMTP_SERVER, SMTP_USERNAME, SMTP_PASSWORD, EMAIL_FROM, EMAIL_TO)):
+        logger.info("未配置邮件，跳过发送")
+        return None
+    if not all([SMTP_SERVER, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, EMAIL_FROM, EMAIL_TO]):
         logger.error("邮件配置不完整，跳过发送邮件")
-        return
+        return False
+    if attachment_path and not attachment_path.is_file():
+        logger.error("缺少报告附件，停止发送")
+        return False
 
     try:
         # 创建邮件容器，支持附件
         msg = MIMEMultipart('mixed')
         msg['From'] = EMAIL_FROM
         msg['To'] = ", ".join(EMAIL_TO)
-        msg['Subject'] = f"{EMAIL_SUBJECT_PREFIX} - {datetime.datetime.now().strftime('%Y-%m-%d')}"
+        msg['Subject'] = f"{EMAIL_SUBJECT_PREFIX} - {report_date or datetime.datetime.now().strftime('%Y-%m-%d')}"
 
         # 创建邮件正文部分
         body_part = MIMEMultipart('alternative')
@@ -280,52 +295,21 @@ def send_email(content, attachment_path=None):
                     msg.attach(attach)
                     logger.info(f"已添加附件: {attachment_path.name}")
             except Exception as e:
-                logger.warning(f"添加附件失败: {str(e)}")
+                logger.error("添加附件失败: %s", type(e).__name__)
+                return False
 
-        # 连接到SMTP服务器
-        logger.info(f"正在连接到 {SMTP_SERVER}:{SMTP_PORT}")
-        
-        # 使用适当的连接方式
-        if SMTP_PORT == 465:
-            # 使用SSL连接
-            import ssl
-            context = ssl.create_default_context()
-            server = smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, context=context)
-            logger.info("使用SSL连接")
-        else:
-            # 使用TLS连接
-            server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30)
-            server.starttls()
-            logger.info("使用TLS连接")
-        
-        # 登录
-        logger.info(f"正在登录邮箱: {SMTP_USERNAME}")
-        server.login(SMTP_USERNAME, SMTP_PASSWORD)
-        
-        # 发送邮件
-        logger.info(f"正在发送邮件给: {EMAIL_TO}")
-        text = msg.as_string()
-        server.sendmail(EMAIL_FROM, EMAIL_TO, text)
-        
-        # 安全关闭连接
-        try:
-            server.quit()
-        except Exception:
-            server.close()
-
+        deliver(msg, SMTP_SERVER, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, EMAIL_FROM, EMAIL_TO)
         attachment_info = f" (包含附件: {attachment_path.name})" if attachment_path and attachment_path.exists() else ""
-        logger.info(f"邮件发送成功，收件人: {', '.join(EMAIL_TO)}{attachment_info}")
+        logger.info("邮件发送成功%s", attachment_info)
         return True
         
+    except DeliveryUnknown:
+        raise
     except Exception as e:
-        logger.error(f"发送邮件失败: {str(e)}")
+        logger.error("发送邮件失败: %s", type(e).__name__)
         # 如果是我们已知的无害错误，但邮件可能已经发送
-        error_str = str(e)
-        if "b'\\x00\\x00\\x00\\x00'" in error_str or "(-1," in error_str:
-            logger.warning("邮件可能已发送成功，但服务器响应异常。请检查收件箱。")
-            return True
-
+        # 连接中断是否可能已送达，由共用的 SMTP 投递函数判断。
         # 提供更详细的错误信息
         # 只记异常类型和消息, 不打印完整 traceback 是为了避免 SMTP 凭据等敏感信息落盘
-        logger.error(f"详细错误信息 (类型={type(e).__name__}): {str(e)}")
+        logger.error("详细错误信息 (类型=%s)", type(e).__name__)
         return False

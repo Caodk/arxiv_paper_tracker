@@ -1,44 +1,104 @@
 name: Daily Paper Analysis
+run-name: ${{ github.event_name == 'workflow_dispatch' && 'arXiv Manual' || github.event.schedule == '40 2 * * *' && 'arXiv Daily 10:40' || 'arXiv Recovery' }}
 
 on:
   schedule:
     - cron: '40 2 * * *'  # 每天北京时间早上10:40运行 (UTC 02:40)
+    # 后两个 UTC 时段是北京时间次日凌晨，仍补前一天的公告。
+    - cron: '0 4 * * *'   # 12:00
+    - cron: '0 10 * * *'  # 18:00
+    - cron: '0 16 * * *'  # 次日 00:00
+    - cron: '0 22 * * *'  # 次日 06:00
   workflow_dispatch:  # 允许手动触发
+    inputs:
+      report_date:
+        description: '补跑的公告日 YYYY-MM-DD，留空使用首次运行时的北京时间'
+        type: string
+        required: false
+      check_only:
+        description: '仅核对名单，不调用 AI、不发送或发布'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+# 调度和手动补跑不能同时使用 arXiv 或写入同一份日报。
+concurrency:
+  group: arxiv-daily
+  cancel-in-progress: false
 
 jobs:
   analyze-papers:
     runs-on: ubuntu-latest
     timeout-minutes: 60  # 设置超时时间为60分钟
-    
+    env:
+      REPORT_TARGET_REPOSITORY: ${{ vars.REPORT_TARGET_REPOSITORY }}
+      REPORT_TARGET_PATH: ${{ vars.REPORT_TARGET_PATH || 'content/arxivanalysis' }}
+      ARXIV_CATEGORIES: ${{ vars.ARXIV_CATEGORIES || 'math.NA,math.AP' }}
+
     steps:
     - uses: actions/checkout@v5
-    
+      with:
+        persist-credentials: false
+
     - name: Set up Python
       uses: actions/setup-python@v6
       with:
         python-version: '3.13'
         cache: 'pip'  # 启用pip缓存
-    
-    - name: Cache papers directory
-      uses: actions/cache@v5
+
+    - name: Restore verified workflow progress
+      id: progress
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPORT_DATE: ${{ inputs.report_date }}
+        CHECK_ONLY: ${{ inputs.check_only }}
+        TRACKER_SCHEDULE: ${{ github.event.schedule }}
+        PYTHONPATH: src
+      run: python scripts/restore_progress.py
+
+    # 查询失败不能当作空仓库。核对模式、停刊日和仍有主任务运行时不访问目标仓库。
+    - name: Checkout report target repo
+      id: target
+      if: >-
+        !inputs.check_only && steps.progress.outputs.history != 'RUNNING' &&
+        steps.progress.outputs.history != 'UNKNOWN' && steps.progress.outputs.scheduled == 'true' &&
+        vars.REPORT_TARGET_REPOSITORY != ''
+      uses: actions/checkout@v5
       with:
-        path: papers
-        key: ${{ runner.os }}-papers-${{ hashFiles('**/requirements.txt') }}
-        restore-keys: |
-          ${{ runner.os }}-papers-
-    
+        repository: ${{ vars.REPORT_TARGET_REPOSITORY }}
+        token: ${{ secrets.REPORT_PUSH_TOKEN || secrets.GH_PAGES_TOKEN }}
+        path: report_target
+
+    - name: Check archived report and receipts
+      id: prepare
+      if: ${{ !inputs.check_only && steps.progress.outputs.history != 'RUNNING' }}
+      env:
+        REPORT_DATE: ${{ steps.progress.outputs.day }}
+        TRACKER_SLOT: ${{ steps.progress.outputs.slot }}
+        TRACKER_HISTORY: ${{ steps.progress.outputs.history }}
+        TRACKER_MAIL: ${{ secrets.SMTP_SERVER != '' || secrets.SMTP_USERNAME != '' || secrets.SMTP_PASSWORD != '' || secrets.EMAIL_FROM != '' || secrets.EMAIL_TO != '' }}
+      run: python src/daily_status.py prepare
+
     - name: Create necessary directories
+      if: inputs.check_only || steps.prepare.outputs.skip == 'false'
       run: |
         mkdir -p papers
         mkdir -p results
-    
+
     - name: Install dependencies
+      id: install
+      if: inputs.check_only || steps.prepare.outputs.skip == 'false'
       run: |
         python -m pip install --upgrade "pip<26"
         python -m pip --version
         pip install -r requirements.txt
 
     - name: Validate AI provider settings
+      id: validate
+      if: steps.install.outcome == 'success' && !inputs.check_only
       env:
         AI_PROVIDER: ${{ vars.AI_PROVIDER || 'qwen' }}
         AI_MODEL: ${{ vars.AI_MODEL || 'qwen-plus' }}
@@ -52,9 +112,20 @@ jobs:
           echo "::error::AI_PROVIDER=nvidia_nim 但未配置 NVIDIA_NIM_API_KEY 或 NVIDIA_API_KEY"
           exit 1
         fi
-    
+
     - name: Run paper analysis
+      id: analysis
+      if: steps.install.outcome == 'success'
+      # 给中断后的进度上传及发布预留时间。
+      timeout-minutes: 48
       env:
+        REPORT_DATE: ${{ steps.progress.outputs.day }}
+        TRACKER_SLOT: ${{ steps.progress.outputs.slot }}
+        TRACKER_HISTORY: ${{ steps.progress.outputs.history }}
+        TRACKER_MAIL: ${{ secrets.SMTP_SERVER != '' || secrets.SMTP_USERNAME != '' || secrets.SMTP_PASSWORD != '' || secrets.EMAIL_FROM != '' || secrets.EMAIL_TO != '' }}
+        CHECK_ONLY: ${{ inputs.check_only }}
+        LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+        TRACKER_PROGRESS_CACHE: 'true'
         # API和邮件配置 (敏感信息)
         DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -94,64 +165,102 @@ jobs:
         EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
         EMAIL_TO: ${{ secrets.EMAIL_TO }}
         # ArXiv搜索配置
-        ARXIV_CATEGORIES: ${{ vars.ARXIV_CATEGORIES || 'math.AP' }}
-        MAX_PAPERS: ${{ vars.MAX_PAPERS || '50' }}
-        SEARCH_DAYS: ${{ vars.SEARCH_DAYS || '3' }}
+        MAX_PAPERS: ${{ vars.MAX_PAPERS || '150' }}
+        SEARCH_DAYS: ${{ vars.SEARCH_DAYS || '2' }}
         # 主题过滤配置
-        PRIORITY_TOPICS: ${{ vars.PRIORITY_TOPICS || 'Navier-Stokes方程|Euler方程|湍流' }}
-        SECONDARY_TOPICS: ${{ vars.SECONDARY_TOPICS || '色散偏微分方程|调和分析|极大算子' }}
+        # 未设置时共用 config.py 中维护的两级研究主题。
+        PRIORITY_TOPICS: ${{ vars.PRIORITY_TOPICS }}
+        SECONDARY_TOPICS: ${{ vars.SECONDARY_TOPICS }}
         # API调用延时配置
         PRIORITY_ANALYSIS_DELAY: ${{ vars.PRIORITY_ANALYSIS_DELAY || '3' }}
         SECONDARY_ANALYSIS_DELAY: ${{ vars.SECONDARY_ANALYSIS_DELAY || '2' }}
         # 邮件配置
         EMAIL_SUBJECT_PREFIX: ${{ vars.EMAIL_SUBJECT_PREFIX || 'ArXiv论文分析报告' }}
       run: |
-        python src/main.py
-    
+        args=(--announcement-date "$REPORT_DATE")
+        if [[ "$CHECK_ONLY" == "true" ]]; then args+=(--check-list); fi
+        python src/main.py "${args[@]}"
+
+    # 邮件失败时仍允许发布已经通过 ID 校验的报告。检查点和 .partial 没有 report 输出。
+    - name: Publish only the verified daily report
+      id: publish
+      if: >-
+        !cancelled() && steps.target.outcome == 'success' &&
+        steps.analysis.outputs.report != '' && !inputs.check_only
+      env:
+        REPORT_FILE: ${{ steps.analysis.outputs.report }}
+        REPORT_DATE: ${{ steps.progress.outputs.day }}
+      run: |
+        set -euo pipefail
+        name="arxiv_analysis_${REPORT_DATE}.md"
+        [[ "$REPORT_FILE" == "results/$name" && -s "$REPORT_FILE" ]]
+        root="$(realpath report_target)"
+        dest="$(realpath -m "$root/$REPORT_TARGET_PATH/$name")"
+        [[ "$dest" == "$root/"* && "$dest" != "$root/.git/"* ]]
+        mkdir -p -- "$(dirname "$dest")"
+        if [[ -e "$dest" ]]; then
+          if cmp -s "$REPORT_FILE" "$dest"; then
+            echo "该公告日已发布同一份报告"
+            exit 0
+          fi
+          echo "::error::同日已有不同内容，保留旧文件，请核对报告工件"
+          exit 1
+        fi
+        cp -- "$REPORT_FILE" "$dest"
+        cd "$root"
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add -- "$dest"
+        git commit -m "[✨ 新增] Daily ArXiv Analysis Report $REPORT_DATE" -- "$dest"
+        git push
+        # 回读目标仓库默认分支，核对写入的确实是刚才校验的文件。
+        git fetch --quiet --depth=1 origin HEAD
+        relative="${dest#"$root"/}"
+        git show "FETCH_HEAD:$relative" | cmp -s - "$dest"
+
+    - name: Reconcile delivery and notify on final failure
+      id: finish
+      if: always() && steps.progress.outcome == 'success' && steps.progress.outputs.history != 'RUNNING' && !inputs.check_only
+      env:
+        REPORT_DATE: ${{ steps.progress.outputs.day }}
+        TRACKER_SLOT: ${{ steps.progress.outputs.slot }}
+        TRACKER_HISTORY: ${{ steps.progress.outputs.history }}
+        TARGET_OUTCOME: ${{ steps.target.outcome }}
+        PREP_OUTCOME: ${{ steps.prepare.outcome }}
+        INSTALL_OUTCOME: ${{ steps.install.outcome }}
+        VALIDATION_OUTCOME: ${{ steps.validate.outcome }}
+        PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+        SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+        SMTP_PORT: ${{ secrets.SMTP_PORT }}
+        SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+        SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+        EMAIL_TO: ${{ secrets.EMAIL_TO }}
+      run: python src/daily_status.py finish
+
+    - name: Save resumable progress
+      uses: actions/upload-artifact@v6
+      # 已完整交付且未发生变化时保留原工件，避免每日重复上传相同的逐篇缓存。
+      if: >-
+        always() && steps.progress.outcome == 'success' && steps.progress.outputs.history != 'RUNNING' &&
+        !inputs.check_only && (steps.prepare.outputs.skip != 'true' || steps.finish.outcome != 'success')
+      with:
+        name: tracker-progress-${{ steps.progress.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          .tracker-state/announcements/
+          .tracker-state/days/
+          .tracker-state/ai-cache/
+          .tracker-state/api-retry-after
+          .tracker-state/api-last-start
+        include-hidden-files: true
+        if-no-files-found: ignore
+        retention-days: 30
+
     - name: Upload analysis results
       uses: actions/upload-artifact@v6
       if: always()  # 即使脚本失败也上传结果
       with:
-        name: arxiv-analysis-results-${{ github.run_number }}
+        name: arxiv-analysis-results-${{ github.run_id }}-${{ github.run_attempt }}
         path: results/
         if-no-files-found: ignore
         retention-days: 30
-    
-    - name: Clean up temporary files
-      run: |
-        rm -rf papers/*.pdf
-
-    - name: Checkout report target repo
-      if: vars.REPORT_TARGET_REPOSITORY != '' || github.repository == 'pikel72/arxiv_paper_tracker'
-      uses: actions/checkout@v5
-      with:
-        repository: ${{ vars.REPORT_TARGET_REPOSITORY || 'pikel72/pages_src' }}
-        token: ${{ secrets.REPORT_PUSH_TOKEN || secrets.GH_PAGES_TOKEN }}
-        path: report_target
-
-    - name: Copy analysis results to report target repo
-      if: vars.REPORT_TARGET_REPOSITORY != '' || github.repository == 'pikel72/arxiv_paper_tracker'
-      env:
-        REPORT_TARGET_PATH: ${{ vars.REPORT_TARGET_PATH || 'content/report' }}
-      run: |
-        mkdir -p "report_target/$REPORT_TARGET_PATH"
-        latest_file=$(ls -t results/*.md 2>/dev/null | head -n 1)
-        if [ -n "$latest_file" ]; then
-          cp "$latest_file" "report_target/$REPORT_TARGET_PATH/"
-          echo "Results copied: $latest_file"
-        else
-          echo "No analysis results available for this run (possible weekend skip)"
-        fi
-
-    - name: Commit and push to report target repo
-      if: vars.REPORT_TARGET_REPOSITORY != '' || github.repository == 'pikel72/arxiv_paper_tracker'
-      env:
-        REPORT_TARGET_PATH: ${{ vars.REPORT_TARGET_PATH || 'content/report' }}
-      run: |
-        cd report_target
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-        git add "$REPORT_TARGET_PATH/"
-        git commit -m "[✨ 新增] Daily ArXiv Analysis Report #${{ github.run_number }}" || echo "No changes to commit"
-        git push
-

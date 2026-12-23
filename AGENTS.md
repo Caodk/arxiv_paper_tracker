@@ -6,10 +6,10 @@
 
 **技术栈**：
 - Python 3.10+
-- `arxiv==2.2.0` - ArXiv API 客户端
-- `openai==0.28` - AI API 封装（注意是 v0.28）
-- `pdfplumber==0.11.0` - PDF 文本提取
-- `requests`, `python-dotenv`, `jinja2`, `pytz`
+- `arxiv==2.2.0`，公告与 Atom 元数据使用 requests、feedparser 和 filelock
+- `openai>=1.0.0`、LiteLLM、Instructor、Pydantic，保留普通文本回退
+- PyMuPDF 优先提取 PDF 文本，pdfplumber 备用
+- Python 依赖以 `requirements.txt` 为准，Actions 使用 Python 3.13
 
 ## 代码库地图
 
@@ -20,6 +20,13 @@ arxiv_paper_tracker/
 │   ├── config.py                 # 配置 + AIClient (AI 统一接口)
 │   ├── models.py                 # SimplePaper, SimpleAuthor
 │   ├── crawler.py                # ArXiv API 爬取
+│   ├── announcements.py          # 官方公告清单、跨列合并、按 ID 补取和校验
+│   ├── arxiv_http.py             # arXiv 访问间隔、限流冷却和重试
+│   ├── author_store.py           # 本地匹配姓名和别名
+│   ├── run_state.py              # 逐篇恢复、成品校验和邮件状态
+│   ├── daily_status.py           # 按公告日预检、计数和保存状态
+│   ├── daily_alert.py            # 工作流摘要和告警去重
+│   ├── mail_transport.py         # 日报与告警共用的 SMTP 投递
 │   ├── analyzer.py               # PDF 提取 + AI 分析
 │   ├── translator.py             # AI 翻译
 │   ├── emailer.py                # SMTP 邮件发送
@@ -29,13 +36,15 @@ arxiv_paper_tracker/
 ├── .github/workflows/
 │   └── daily_paper_analysis.yml  # GitHub Actions 定时任务
 ├── requirements.txt              # 依赖
+├── tracked_authors.json          # 普通日报关注名单，允许空数组
+├── scripts/restore_progress.py   # 恢复同日可信进度工件
 ├── .env.example                  # 环境变量模板
 └── run_tracker.bat               # Windows 交互脚本
 ```
 
 **核心流程**：
 ```
-main.py → crawler.py (获取论文) → analyzer.py (AI 主题判断)
+main.py → crawler.py → announcements.py（数学公告）→ author_store.py（本地匹配）→ analyzer.py（分级）
     ↓
 优先级1: analyze_paper() → utils.py (写文件) → emailer.py (发邮件)
 优先级2: translator.py (翻译) → utils.py → emailer.py
@@ -46,7 +55,7 @@ main.py → crawler.py (获取论文) → analyzer.py (AI 主题判断)
 
 | 模块 | 主要类/函数 | 作用 | 导入位置 |
 |------|------------|------|----------|
-| **config.py** | `AIClient` | 统一 8 种 AI 提供商接口，内置重试，支持用量统计 | 所有模块 |
+| **config.py** | `AIClient` | 统一多种 AI 提供商接口，内置重试，支持用量统计 | 所有模块 |
 | **crawler.py** | `get_recent_papers()` | 获取 ArXiv 论文列表，支持日期范围 | main.py |
 | **analyzer.py** | `analyze_paper()`, `check_topic_relevance()` | PDF 提取 + AI 分析 + 主题判断，支持深度思考模式 | main.py |
 | **translator.py** | `translate_abstract_with_deepseek()` | 翻译摘要/标题 | main.py |
@@ -57,7 +66,7 @@ main.py → crawler.py (获取论文) → analyzer.py (AI 主题判断)
 
 ## 环境配置
 
-**必需环境变量** (.env)：
+正式分析只需所选供应商的密钥，发送邮件才需要完整 SMTP 配置。仅核对名单无需配置密钥。
 ```
 DEEPSEEK_API_KEY=sk-xxx
 OPENAI_API_KEY=sk-xxx
@@ -74,13 +83,13 @@ EMAIL_TO=recipient@xxx.com
 
 **可选配置**：
 ```
-AI_PROVIDER=deepseek  # 支持: deepseek, openai, glm, qwen, doubao, kimi, openrouter, siliconflow, custom
-AI_MODEL=deepseek-chat
-ARXIV_CATEGORIES=math.AP
-MAX_PAPERS=50
-SEARCH_DAYS=3
-PRIORITY_TOPICS=Navier-Stokes方程|Euler方程
-SECONDARY_TOPICS=色散偏微分方程|调和分析
+AI_PROVIDER=deepseek  # 支持: deepseek, openai, glm, qwen, doubao, kimi, openrouter, siliconflow, nvidia_nim, custom
+AI_MODEL=deepseek-v4-flash
+ARXIV_CATEGORIES=math.NA,math.AP
+MAX_PAPERS=150
+SEARCH_DAYS=2
+PRIORITY_TOPICS=Maxwell方程|Helmholtz方程|多尺度方法|广义多尺度有限元方法|局部正交分解|LOD|均匀化理论|污染效应|色散分析|广义有限元|扩展有限元|电磁|界面问题|角点奇性|裂纹扩散
+SECONDARY_TOPICS=有限元外微分|Helmholtz分解|离散De Rham|旋度|散度|曲面偏微分方程数值解|Trefftz方法|间断有限元|高波数|高对比|保结构|PINN|算子学习
 MAX_THREADS=5
 ```
 
@@ -90,6 +99,8 @@ MAX_THREADS=5
 ```bash
 # 批量模式（自动日期）
 python src/main.py
+python src/main.py --check-list
+python src/main.py --announcement-date 2026-12-22 --no-email
 
 # 指定日期范围
 python src/main.py --date 2025-01-01:2025-01-07
@@ -127,7 +138,7 @@ python src/main.py --clear-cache analysis
 **测试**：
 ```bash
 # 运行所有测试
-python tests/test_*.py
+python -m pytest tests -q
 
 # 单独运行某个测试
 python tests/test_ai_providers.py
@@ -174,7 +185,7 @@ run_tracker.bat  # 交互式菜单
 - 编辑环境变量 `PRIORITY_TOPICS` 和 `SECONDARY_TOPICS`
 
 **调整日期逻辑**：
-- 修改 `crawler.py` 的 `get_recent_papers()` 中的星期计算
+- 公告日期与完整性由 `announcements.py` 管理，`crawler.py` 保留 `--date` 的投稿时间检索。
 
 **调试 AI 调用**：
 - 检查 `config.py` 的 `AIClient.chat_completion()` 重试逻辑
@@ -204,17 +215,18 @@ class SimpleAuthor:
 ## GitHub Actions
 
 - 定时任务：`.github/workflows/daily_paper_analysis.yml`
-- 运行时间：每天 10:40（北京时间）
-- 超时：40 分钟
-- 手动触发：Settings → Actions → "Run workflow"
-- 结果上传：GitHub Artifacts（保留 30 天）
+- 北京时间 10:40 主任务，12:00、18:00、次日 00:00 和 06:00 核对同一公告日。最后一步按回执决定告警。
+- 重跑按首次创建时间与原定时段或手动指定日期定位。历史记录、公告完整性、逐篇状态、博客和邮件分别核对。
+- 总时限 60 分钟，分析步骤最多 48 分钟，预留上传和交付时间。
+- 手动运行在 Actions → Daily Paper Analysis → Run workflow，默认只核对名单。
+- 结果与进度工件保留 30 天，只有本次校验合格的精确文件路径可进入博客步骤。
 
 ## 注意事项
 
-1. **openai 版本**：使用 `openai==0.28`，不是 v1.x
-2. **PDF 清理**：main.py 在所有分析完成后统一清理 PDF 文件
-3. **周末跳过**：crawler.py 在周六、周日自动返回空列表
-4. **缓存目录**：`.cache/` 已在 `.gitignore` 中
+1. **AI 依赖** 按当前 `requirements.txt` 安装，保留上游结构化模型接口。
+2. **PDF 清理** 只清理本次程序创建的临时 PDF，保护用户原件。
+3. **周末跳过** 公告模式按北京时间和 `arxiv_schedule.json` 判定，缺失公告不能当作零篇。
+4. **进度目录** `.tracker-state/` 与普通 AI 缓存 `.cache/` 分开，均已忽略。
 5. **测试覆盖**：关键路径有测试，修改后务必运行对应测试
 
 ## AI 提供商支持
@@ -228,6 +240,7 @@ class SimpleAuthor:
 - `kimi` - Kimi (Moonshot)
 - `openrouter` - OpenRouter
 - `siliconflow` - SiliconFlow
+- `nvidia_nim` - NVIDIA NIM
 - `custom` - 自定义 API base 和 key
 
 ## 缓存系统
@@ -244,8 +257,10 @@ class SimpleAuthor:
 ## 主题过滤逻辑
 
 论文分类：
-- **优先级 1**（重点关注）：完整 PDF 分析 + 详细报告
+- **优先级 1**（重点关注）按指定阅读范围给出 PDF 导读，默认前 10 页，明确列出实际提取页。
 - **优先级 2**（了解领域）：仅翻译摘要和标题
 - **不相关**：仅记录中文标题
 
 分类通过 AI 判断，基于 `PRIORITY_TOPICS` 和 `SECONDARY_TOPICS` 配置。
+
+普通日报只查 `math.NA` 和 `math.AP`。普通关注作者至少二级，`force_priority_1: true` 直接一级。名单见 `tracked_authors.json`。禁止逐人额外检索全学科。PINN 与算子学习求解 PDE 默认二级，核心贡献直接针对一级方向则升一级。详见 [数学日报使用指南](docs/DAILY_MATH.md)。

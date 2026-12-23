@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from config import get_ai_client
+from config import AIConfigurationError, get_ai_client
 from cache import get_cached_translation, cache_translation
 
 logger = logging.getLogger(__name__)
@@ -65,8 +65,8 @@ def _translation_math_instructions(fragments):
 
 TRANSLATION_TITLE_REQUIREMENTS = """
 翻译要求：
-1. 翻译对象默认面向偏微分方程与分析理论研究者，而不是面向泛科普读者。
-2. 标题翻译要学术、准确、克制，优先使用本领域常见术语，不要写成解释性副标题，也不要为了“顺口”改写定理强度。
+1. 翻译对象默认面向有限元、多尺度方法与偏微分方程研究者，而不是面向泛科普读者。
+2. 标题翻译要学术、准确、克制，不改写定理强度。保留 FEM、FEEC、LOD、PINN 等缩写，区分 Helmholtz 方程和 Helmholtz 分解。
 3. 原文中的数学对象、方程名、模型名、性质名、方法名要尽量使用稳定译法；拿不准时宁可直译，也不要擅自意译发挥。
 4. 不要遗漏限定词，如 global, local, quantitative, asymptotic, sharp, generic, axisymmetric, without swirl, critical, supercritical, conditional 等。
 5. existence、uniqueness、regularity、well-posedness、blow-up、scattering、decay、stability、instability、asymptotics、vanishing viscosity 等术语要准确保留其理论含义，不要弱化。
@@ -92,7 +92,7 @@ class StructuredTitleTranslation(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     chinese_title: str = Field(
-        description="面向偏微分方程与分析理论读者的中文标题翻译, 只返回标题文本本身。若标题中出现任何公式、LaTeX 命令、变量名或符号片段, 必须逐字符原样保留。"
+        description="面向有限元、多尺度方法与偏微分方程读者的中文标题翻译, 只返回标题文本本身。若标题中出现任何公式、LaTeX 命令、变量名或符号片段, 必须逐字符原样保留。"
     )
 
     @field_validator("chinese_title", mode="before")
@@ -147,7 +147,7 @@ def _build_translation_messages(paper, translate_title_only=False):
             f"摘要: {paper.summary}\n"
         )
     return [
-        {"role": "system", "content": "你是一位偏微分方程与分析理论方向的学术翻译专家. 请严格遵守返回 schema. "},
+        {"role": "system", "content": "你是一位有限元、多尺度方法与偏微分方程方向的学术翻译专家. 请严格遵守返回 schema. "},
         {"role": "user", "content": prompt},
     ]
 
@@ -188,6 +188,16 @@ def _build_translation_fallback_prompt(paper, translate_title_only=False):
             """
 
 
+def valid_translation(text, title_only=False):
+    """拒绝空返回、错误占位与只有标题的摘要翻译。"""
+    if not isinstance(text, str) or "**翻译出错**" in text:
+        return False
+    if not re.search(r"^\*\*中文标题\*\*:[ \t]*\S", text, re.M):
+        return False
+    return title_only or bool(re.search(r"^\*\*摘要翻译\*\*:\s*\S", text, re.M))
+
+
+
 def translate_abstract_with_deepseek(paper, translate_title_only=False, use_cache=True):
     """使用DeepSeek API翻译论文摘要"""
     arxiv_id = paper.get_short_id()
@@ -195,7 +205,7 @@ def translate_abstract_with_deepseek(paper, translate_title_only=False, use_cach
 
     if use_cache:
         cached = get_cached_translation(cache_id, title_only=translate_title_only)
-        if cached is not None:
+        if cached is not None and valid_translation(cached, translate_title_only):
             cache_type = "标题" if translate_title_only else "摘要"
             logger.info(f"[缓存命中] {cache_type}翻译: {paper.title}")
             return cached
@@ -227,17 +237,22 @@ def translate_abstract_with_deepseek(paper, translate_title_only=False, use_cach
                 )
                 translation = _render_abstract_translation(structured)
             translation = _restore_translation_math(translation, math_fragments)
+        except AIConfigurationError:
+            raise
         except Exception as structured_error:
             logger.warning("结构化翻译失败，将回退到普通文本模式: %s", str(structured_error))
             prompt = _build_translation_fallback_prompt(protected_paper, translate_title_only=translate_title_only)
             prompt += math_instructions
             translation = get_ai_client().chat_completion(
                 messages=[
-                    {"role": "system", "content": "你是一位偏微分方程与分析理论方向的学术翻译专家. "},
+                    {"role": "system", "content": "你是一位有限元、多尺度方法与偏微分方程方向的学术翻译专家. "},
                     {"role": "user", "content": prompt},
                 ]
             )
             translation = _restore_translation_math(translation, math_fragments)
+
+        if not valid_translation(translation, translate_title_only):
+            raise ValueError("翻译缺少中文标题或完整摘要")
 
         # 提取翻译后的标题用于日志
         translated_title = ""
@@ -265,6 +280,8 @@ def translate_abstract_with_deepseek(paper, translate_title_only=False, use_cach
         if use_cache:
             cache_translation(cache_id, translation, title_only=translate_title_only)
         return translation
+    except AIConfigurationError:
+        raise
     except Exception as e:
         if translate_title_only:
             logger.error(f"翻译标题失败 {paper.title}: {str(e)}")

@@ -8,6 +8,8 @@ from typing import Optional, Tuple
 
 import requests
 
+from announcements import announced_papers
+from arxiv_http import request, retry_delay
 from config import SEARCH_DAYS, MAX_PAPERS
 from models import SimplePaper
 
@@ -15,47 +17,11 @@ logger = logging.getLogger(__name__)
 
 
 def _get_retry_after_seconds(response, fallback: int) -> int:
-    retry_after = response.headers.get("Retry-After") if response is not None else None
-    if retry_after:
-        try:
-            return max(int(retry_after), fallback)
-        except (TypeError, ValueError):
-            pass
-    return fallback
+    return retry_delay(response, 0, minimum=fallback)
 
 
 def _fetch_arxiv_response(url: str, max_retries: int = 4, timeout: int = 30):
-    backoff = 10
-    last_status = None
-
-    for attempt in range(1, max_retries + 1):
-        try:
-            response = requests.get(url, timeout=timeout)
-            if response.status_code == 200:
-                return response
-
-            last_status = response.status_code
-            if response.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
-                wait_time = _get_retry_after_seconds(response, backoff)
-                logger.warning(f"arXiv 暂时不可用，状态码: {response.status_code}，第 {attempt}/{max_retries} 次重试，等待 {wait_time}s")
-                time.sleep(wait_time)
-                backoff *= 2
-                continue
-
-            logger.error(f"Failed to fetch data from arXiv, status: {response.status_code}")
-            return None
-        except requests.RequestException as e:
-            if attempt < max_retries:
-                logger.warning(f"请求 arXiv 失败: {str(e)}，第 {attempt}/{max_retries} 次重试")
-                time.sleep(backoff)
-                backoff *= 2
-                continue
-            logger.error(f"请求 arXiv 最终失败: {str(e)}")
-            return None
-
-    if last_status is not None:
-        logger.error(f"Failed to fetch data from arXiv, status: {last_status}")
-    return None
+    return request(url=url, attempts=max_retries, timeout=timeout)
 
 
 def parse_date_arg(date_str: str) -> Tuple[datetime.datetime, datetime.datetime]:
@@ -100,7 +66,7 @@ def _format_arxiv_datetime(dt: datetime.datetime) -> str:
     return dt.astimezone(datetime.timezone.utc).strftime('%Y%m%d%H%M')
 
 
-def get_recent_papers(categories, max_results=MAX_PAPERS, target_date: Optional[str] = None):
+def get_recent_papers(categories, max_results=MAX_PAPERS, target_date: Optional[str] = None, *, announcement_date=None, journal=None):
     """
     获取最近几天内发布或更新的指定类别的论文（基于最后更新日期）
     
@@ -110,6 +76,10 @@ def get_recent_papers(categories, max_results=MAX_PAPERS, target_date: Optional[
         target_date: 指定日期，格式 "20251225" 或 "20251220:20251225" (也支持 "2025-12-25" 格式)
                     如果为 None，则按当前日期和星期自动计算
     """
+    # 日报只按官方公告归属日取 ID，以下投稿时间算法留给历史检索与旧调用方。
+    if announcement_date is not None:
+        return announced_papers(announcement_date, categories, journal=journal)
+
     today = datetime.datetime.now(datetime.timezone.utc)
     
     # 如果指定了日期，直接使用
@@ -119,7 +89,7 @@ def get_recent_papers(categories, max_results=MAX_PAPERS, target_date: Optional[
             logger.info(f"使用指定日期范围: {start_time.strftime('%Y-%m-%d %H:%M')} ~ {end_time.strftime('%Y-%m-%d %H:%M')}")
         except ValueError as e:
             logger.error(f"日期格式错误: {target_date}，应为 YYYYMMDD 或 YYYYMMDD:YYYYMMDD (也支持 YYYY-MM-DD 格式)")
-            return []
+            raise
     else:
         # 原有的按星期自动计算逻辑
         weekday = today.weekday()  # 0=周一, 1=周二, ..., 6=周日
@@ -167,10 +137,14 @@ def get_recent_papers(categories, max_results=MAX_PAPERS, target_date: Optional[
     # 发送请求
     response = _fetch_arxiv_response(url)
     if response is None:
-        return []
+        raise RuntimeError("arXiv 请求失败，不能将失败当作零篇论文")
     
     # 解析XML
     feed = feedparser.parse(response.content)
+    if feed.bozo or any(getattr(entry, "id", "").endswith("/api/errors") for entry in feed.entries):
+        raise ValueError("arXiv 返回损坏或错误的 Atom 数据")
+    if int(feed.feed.get("opensearch_totalresults", 0)) > len(feed.entries):
+        logger.warning("投稿时间查询受 MAX_PAPERS 限制，仅展示前 %d 条，不能作为完整公告", len(feed.entries))
     logger.info(f"API返回的总条目数: {len(feed.entries)}")
 
     papers = []

@@ -4,6 +4,8 @@
 import json
 import hashlib
 import logging
+import tempfile
+import os
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Any
@@ -11,7 +13,9 @@ from typing import Optional, Any
 logger = logging.getLogger(__name__)
 
 # 缓存目录
-CACHE_DIR = Path(__file__).parent.parent / ".cache"
+# 仅正式 Actions 把各阶段缓存放入本期进度，避免补跑时重复请求已成功的模型调用。
+CACHE_DIR = (Path(".tracker-state/ai-cache") if os.getenv("TRACKER_PROGRESS_CACHE") == "true"
+             else Path(__file__).parent.parent / ".cache")
 
 # 缓存过期时间（小时）
 CACHE_EXPIRY_HOURS = {
@@ -20,6 +24,29 @@ CACHE_EXPIRY_HOURS = {
     "analysis": 168,        # 分析结果缓存7天
     "translation": 168,     # 翻译结果缓存7天
 }
+
+
+def fingerprint(*parts) -> str:
+    """顺序稳定且不在缓存文件名中明文写入论文和配置内容。"""
+    encoded = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def atomic_json(path: Path, data) -> None:
+    """中断或并发时只能读到写完的 JSON。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as fp:
+        tmp = Path(fp.name)
+        try:
+            json.dump(data, fp, ensure_ascii=False)
+        except Exception:
+            fp.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _ensure_cache_dir():
@@ -72,14 +99,15 @@ def get_cache(cache_type: str, key: str) -> Optional[Any]:
         with open(cache_path, 'r', encoding='utf-8') as f:
             cache_data = json.load(f)
         
-        if _is_cache_valid(cache_data, cache_type):
+        if (cache_data.get("key") == key and cache_data.get("cache_type") == cache_type
+                and _is_cache_valid(cache_data, cache_type)):
             logger.debug(f"缓存命中: {cache_type}/{key}")
             return cache_data.get("data")
         else:
             logger.debug(f"缓存过期: {cache_type}/{key}")
             return None
             
-    except (json.JSONDecodeError, KeyError) as e:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         logger.warning(f"缓存读取失败: {cache_path}, 错误: {e}")
         return None
 
@@ -106,8 +134,7 @@ def set_cache(cache_type: str, key: str, data: Any) -> bool:
             "data": data
         }
         
-        with open(cache_path, 'w', encoding='utf-8') as f:
-            json.dump(cache_data, f, ensure_ascii=False, indent=2)
+        atomic_json(cache_path, cache_data)
         
         logger.debug(f"缓存写入: {cache_type}/{key}")
         return True
@@ -184,16 +211,21 @@ def cache_classification(arxiv_id: str, priority: int, reason: str) -> bool:
 def get_cached_classification(arxiv_id: str) -> Optional[tuple]:
     """获取缓存的分类结果，返回 (priority, reason) 或 None"""
     data = get_cache("classification", arxiv_id)
-    if data:
+    if isinstance(data, dict) and data.get("priority") in (0, 1, 2) and data.get("reason"):
         return (data["priority"], data["reason"])
     return None
+
+
+def public_analysis_meta(metadata: dict) -> dict:
+    """保留模型与页码等可追溯信息，排除可能含请求内容的原始异常。"""
+    return {k: v for k, v in metadata.items() if "error" not in k and not k.endswith("_reason")}
 
 
 def cache_analysis(arxiv_id: str, analysis: str, metadata: Optional[dict] = None) -> bool:
     """缓存论文分析结果"""
     payload = {"analysis": analysis}
     if metadata:
-        payload["metadata"] = metadata
+        payload["metadata"] = public_analysis_meta(metadata)
     return set_cache("analysis", arxiv_id, payload)
 
 
@@ -217,11 +249,11 @@ def build_analysis_cache_key(base_key: str, request_state: Optional[dict] = None
     budget = state.get("thinking_budget")
     effort = state.get("thinking_effort") or ""
     schema_version = state.get("analysis_schema_version") or "paper_analysis_v2_cleanup"
-    structured_mode = state.get("structured_output_mode") or "structured"
+    structured_mode = state.get("structured_output_mode") or state.get("structured_mode") or "structured"
     budget_part = "" if budget is None else str(budget)
-    cleanup_enabled = state.get("cleanup_applied")
-    if cleanup_enabled is None:
-        cleanup_enabled = state.get("cleanup_requested")
+    # 请求阶段 cleanup_applied 默认为 False，实际响应才可以用它判定是否真正整理成功。
+    cleanup_enabled = (state.get("cleanup_applied") if state.get("cleanup_attempted")
+                       else state.get("cleanup_requested") or state.get("cleanup_applied"))
     cleanup_state = "on" if cleanup_enabled else "off"
     cleanup_provider = state.get("cleanup_provider") if cleanup_enabled else ""
     cleanup_model = state.get("cleanup_effective_model") if cleanup_enabled else ""
@@ -231,20 +263,26 @@ def build_analysis_cache_key(base_key: str, request_state: Optional[dict] = None
     cleanup_budget_part = "" if cleanup_budget is None else str(cleanup_budget)
     return (
         f"{base_key}|{provider}|{model}|thinking={thinking_applied}|budget={budget_part}|"
+        f"pages={state.get('max_pages', 10)}|input={state.get('input_fingerprint', '')}|"
         f"effort={effort}|schema={schema_version}|structured={structured_mode}|"
-        f"cleanup={cleanup_state}|cleanup_provider={cleanup_provider or 'none'}|"
+        f"cleanup_requested={bool(state.get('cleanup_requested'))}|cleanup={cleanup_state}|cleanup_provider={cleanup_provider or 'none'}|"
         f"cleanup_model={cleanup_model or 'none'}|cleanup_thinking={cleanup_thinking}|"
         f"cleanup_budget={cleanup_budget_part}|cleanup_effort={cleanup_effort}"
     )
 
 
+def _translation_key(arxiv_id: str, title_only: bool) -> str:
+    from config import AI_PROVIDER, AI_MODEL
+    return fingerprint("fem-translation-v1", arxiv_id, AI_PROVIDER, AI_MODEL, "title" if title_only else "abstract")
+
+
 def cache_translation(arxiv_id: str, translation: str, title_only: bool = False) -> bool:
     """缓存翻译结果"""
-    cache_key = f"{arxiv_id}_title" if title_only else arxiv_id
+    cache_key = _translation_key(arxiv_id, title_only)
     return set_cache("translation", cache_key, translation)
 
 
 def get_cached_translation(arxiv_id: str, title_only: bool = False) -> Optional[str]:
     """获取缓存的翻译结果"""
-    cache_key = f"{arxiv_id}_title" if title_only else arxiv_id
+    cache_key = _translation_key(arxiv_id, title_only)
     return get_cache("translation", cache_key)

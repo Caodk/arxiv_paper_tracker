@@ -1,7 +1,6 @@
 """Hermes 备用日报：核对远端、补跑并检索关注作者。"""
 import argparse
 import datetime as dt
-from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
 import json
@@ -20,78 +19,23 @@ import feedparser
 import requests
 from dotenv import load_dotenv
 from author_store import load_authors
+from arxiv_http import API, RateLimited, request, retry_delay
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = Path.home() / '.local/state/arxiv-paper-tracker'
 PAGES = STATE / 'pages'
-API = 'https://export.arxiv.org/api/query'
 TZ = dt.timezone(dt.timedelta(hours=8))
-RETRY_STATUSES = {429, 500, 502, 503, 504}
-
-
-class RateLimited(RuntimeError):
-    """交给下一调度时段重试，不在当前进程等待或发送告警。"""
-    def __init__(self, retry_at):
-        super().__init__('arXiv HTTP 429')
-        self.retry_at = retry_at
 
 
 class PublicationDeferred(RuntimeError):
     """Git 和官方 API 均暂不可用，保留完整报告留待下一时段发布。"""
 
 
-def retry_delay(response, attempt):
-    """限流需要分钟级冷却；优先遵守服务端给出的恢复时间。"""
-    delay = min(60 * (2 ** attempt), 600)
-    value = response.headers.get('Retry-After') if response is not None else None
-    if value:
-        try:
-            delay = max(delay, float(value))
-        except ValueError:
-            try:
-                delay = max(delay, (parsedate_to_datetime(value) - dt.datetime.now(dt.timezone.utc)).total_seconds())
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return delay
 
 
 def api_response(params, url=None):
     """跨查询串行访问，防止作者查询和分页在三秒间隔内连续请求。"""
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / 'api.lock').open('a+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        cooldown = STATE / 'api-retry-after'
-        if cooldown.exists() and float(cooldown.read_text()) > time.time():
-            raise RateLimited(float(cooldown.read_text()))
-        for attempt in range(5):
-            lock.seek(0)
-            previous = lock.read().strip()
-            if previous:
-                time.sleep(max(0, 3.1 - (time.time() - float(previous))))
-            lock.seek(0)
-            lock.truncate()
-            lock.write(str(time.time()))
-            lock.flush()
-            response = None
-            try:
-                response = requests.get(url or API, params=params, timeout=60)
-                if response.status_code == 429:
-                    retry_at = time.time() + retry_delay(response, attempt)
-                    # 服务端冷却期是全局限制，跨报告日期也必须遵守。
-                    cooldown.write_text(str(retry_at))
-                    raise RateLimited(retry_at)
-                response.raise_for_status()
-                return response
-            except requests.RequestException as exc:
-                if response is not None and response.status_code not in RETRY_STATUSES:
-                    raise
-                if attempt == 4:
-                    raise RuntimeError('arXiv 接口在 5 次退避重试后仍不可用，未将失败当作零篇论文') from exc
-                delay = retry_delay(response, attempt)
-                logging.warning('arXiv 请求失败（%s），第 %s/5 次，等待 %.0f 秒',
-                                response.status_code if response is not None else type(exc).__name__, attempt + 1, delay)
-                time.sleep(delay)
-
+    return request(params, url, state=STATE, attempts=5, defer=True)
 
 class AlreadyPublished(BaseException):
     def __init__(self, day, report):

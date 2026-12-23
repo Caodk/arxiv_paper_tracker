@@ -1,6 +1,6 @@
 """服务器作者库独立于 Git 工作区，原子替换并保留每次修改前的副本。"""
 import datetime as dt
-import fcntl
+import unicodedata
 import json
 import os
 from pathlib import Path
@@ -9,10 +9,12 @@ import shutil
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PATH = Path.home() / '.config/arxiv-paper-tracker/authors.json'
+# 正常日报只读取用户显式维护的名单。服务器作者库和仓库种子仍由旧入口管理。
+TRACKED_PATH = ROOT / 'tracked_authors.json'
 
 
 def normalize(name):
-    return ' '.join(re.sub(r'[^\w ]', ' ', name.casefold()).split())
+    return ' '.join(re.sub(r'[^\w ]', ' ', unicodedata.normalize('NFC', name).casefold()).split())
 
 
 def library_path():
@@ -30,6 +32,8 @@ def validate(authors):
         aliases = author.get('aliases', [])
         if not isinstance(aliases, list) or any(not isinstance(a, str) or not normalize(a) for a in aliases):
             raise ValueError('aliases 必须是非空姓名字符串组成的数组')
+        if not isinstance(author.get('force_priority_1', False), bool):
+            raise ValueError('force_priority_1 必须是布尔值')
         if not isinstance(author.get('enabled', True), bool) or not isinstance(author.get('notes', ''), str):
             raise ValueError('enabled 必须是布尔值，notes 必须是字符串')
         for name in [author['name'], *aliases]:
@@ -48,7 +52,38 @@ def load_authors(path=None):
     return validate(json.loads(path.read_text(encoding='utf-8-sig')))
 
 
+def match_authors(papers, path=None):
+    """只在本期已获取的两类数学论文中匹配全名或显式别名，不向 arXiv 逐人查询。"""
+    index = {}
+    for author in load_authors(path or TRACKED_PATH):
+        if author.get('enabled', True):
+            for name in [author['name'], *author.get('aliases', [])]:
+                index[normalize(name)] = author
+
+    for paper in papers:
+        sources = getattr(paper, 'announcement_categories', None) or paper.categories
+        hits = {}
+        if {'math.NA', 'math.AP'}.intersection(sources):
+            for member in paper.authors:
+                item = index.get(normalize(member.name))
+                if item:
+                    hits[item['name']] = item.get('force_priority_1', False)
+        # 只附加命中姓名和规则，私人备注及其他关注者不进入模型请求和报告。
+        paper.tracked_authors = tuple(hits)
+        paper.forced_authors = tuple(name for name, forced in hits.items() if forced)
+
+
+def author_label(paper):
+    """同一篇出现多名关注作者时，只标明真正设置了强制一级的人。"""
+    forced = getattr(paper, 'forced_authors', ())
+    return '、'.join(name + ('（强制一级）' if name in forced else '')
+                    for name in getattr(paper, 'tracked_authors', ()))
+
+
+
 def change_authors(edit, path=None):
+    # 文件锁仅用于原服务器的作者库写入，Windows 日报不需要 fcntl。
+    import fcntl
     path = Path(path) if path else library_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix('.lock').open('a') as lock:

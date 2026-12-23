@@ -49,6 +49,9 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
+# 可恢复的公告批次与发送记录不与普通 AI 缓存一起清除
+.tracker-state/
+
 # Results and runtime artifacts
 results/
 papers/

@@ -5,16 +5,16 @@
 主要函数：
 
 - `extract_pdf_text(pdf_path, max_pages=10)`
-  - 作用：使用 `pdfplumber` 提取 PDF 指定页数的文本。
+  - 优先用 PyMuPDF，必要时回退至 pdfplumber。跳过无正文页。
   - 返回：字符串，包含每页文本和页码分隔标记。
 
 - `check_topic_relevance(paper)`
-  - 作用：调用 `ai_client.chat_completion` 判断论文是否匹配 `PRIORITY_TOPICS` 或 `SECONDARY_TOPICS`。
+  - 结合两级主题与 `tracked_authors.json` 的本地作者匹配结果分级。分类异常留待补跑。
   - 返回：`(priority:int, reason:str)`，其中 `priority` 为 0/1/2。
 
 - `analyze_paper(pdf_path, paper)`
   - 作用：把 PDF 内容与论文元信息组成 prompt，通过 AI 生成详细分析（中文，Markdown，支持 MathJax）。
-  - 返回：AI 生成的字符串（Markdown）。
+  - 返回 Markdown、用量和分析元数据的三元组。
 
 示例用法：
 

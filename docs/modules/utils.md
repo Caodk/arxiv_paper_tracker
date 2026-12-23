@@ -5,16 +5,16 @@
 主要函数：
 
 - `write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers=None, filename=None)`
-  - 作用：将分析结果写入带时间戳的 Markdown 文件，返回路径。
+  - 写入指定的 Markdown 文件。日报在独立校验通过后按公告日定名。
 
 - `write_single_analysis(paper, analysis, filename: str = None)`
   - 作用：为单论文分析生成更简洁的 Markdown 文件。
 
 - `download_paper(paper, output_dir)`
-  - 作用：将 PDF 下载到 `output_dir`，若已存在则跳过。
+  - 下载至独立的临时 PDF，检查文件头和可读性。
 
 - `delete_pdf(pdf_path)`
-  - 作用：删除本地 PDF 文件以节省空间。
+  - 仅允许删除本进程下载的文件，保护用户同名文件。
 
 示例：
 

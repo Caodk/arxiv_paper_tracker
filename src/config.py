@@ -87,7 +87,7 @@ AI_REQUEST_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "120"))
 ANALYSIS_REQUEST_TIMEOUT = int(os.getenv("ANALYSIS_REQUEST_TIMEOUT", "600"))
 STRUCTURED_MAX_RETRIES = int(os.getenv("STRUCTURED_MAX_RETRIES", "1"))
 SMTP_SERVER = os.getenv("SMTP_SERVER")
-SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_PORT = int(os.getenv("SMTP_PORT", "").strip() or "587")
 SMTP_USERNAME = os.getenv("SMTP_USERNAME")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 EMAIL_FROM = os.getenv("EMAIL_FROM")
@@ -101,30 +101,35 @@ LOG_FILE = os.getenv("LOG_FILE", "arxiv_tracker.log")
 LOG_MAX_BYTES = int(os.getenv("LOG_MAX_BYTES", "5242880"))
 LOG_BACKUP_COUNT = int(os.getenv("LOG_BACKUP_COUNT", "5"))
 
-CATEGORIES = [cat.strip() for cat in os.getenv("ARXIV_CATEGORIES", "math.AP").split(",") if cat.strip()]
-MAX_PAPERS = int(os.getenv("MAX_PAPERS", "50"))
-SEARCH_DAYS = int(os.getenv("SEARCH_DAYS", "3"))
+# 以集合去重但保留配置顺序，避免同一公告被重复抓取。
+MATH_CATEGORIES = ("math.NA", "math.AP")
+CATEGORIES = list(dict.fromkeys(
+    cat.strip() for cat in (os.getenv("ARXIV_CATEGORIES") or ",".join(MATH_CATEGORIES)).split(",")
+    if cat.strip()
+))
+MAX_PAPERS = int(os.getenv("MAX_PAPERS", "150"))
+SEARCH_DAYS = int(os.getenv("SEARCH_DAYS", "2"))
 
 default_priority_topics = [
-    "流体力学中偏微分方程的数学理论",
-    "Navier-Stokes方程",
-    "Euler方程",
-    "Prandtl方程",
-    "湍流",
-    "涡度",
+    "Maxwell方程", "Helmholtz方程", "多尺度方法", "广义多尺度有限元方法", "局部正交分解",
+    "LOD", "均匀化理论", "污染效应", "色散分析", "广义有限元", "扩展有限元",
+    "电磁", "界面问题", "角点奇性", "裂纹扩散",
 ]
 
 default_secondary_topics = [
-    "色散偏微分方程的数学理论",
-    "双曲偏微分方程的数学理论",
-    "调和分析",
-    "极大算子",
-    "椭圆偏微分方程",
-    "抛物偏微分方程",
+    "有限元外微分", "Helmholtz分解", "离散De Rham", "旋度", "散度", "曲面偏微分方程数值解",
+    "Trefftz方法", "间断有限元", "高波数", "高对比", "保结构", "PINN", "算子学习",
 ]
 
-PRIORITY_TOPICS = os.getenv("PRIORITY_TOPICS", "|".join(default_priority_topics)).split("|")
-SECONDARY_TOPICS = os.getenv("SECONDARY_TOPICS", "|".join(default_secondary_topics)).split("|")
+
+def _topics(name, defaults):
+    # GitHub 未配置时传入空串，结尾的竖线也不应生成空主题。
+    topics = [t.strip() for t in os.getenv(name, "").split("|") if t.strip()]
+    return list(dict.fromkeys(topics)) or defaults
+
+
+PRIORITY_TOPICS = _topics("PRIORITY_TOPICS", default_priority_topics)
+SECONDARY_TOPICS = _topics("SECONDARY_TOPICS", default_secondary_topics)
 
 PRIORITY_ANALYSIS_DELAY = int(os.getenv("PRIORITY_ANALYSIS_DELAY", "3"))
 SECONDARY_ANALYSIS_DELAY = int(os.getenv("SECONDARY_ANALYSIS_DELAY", "2"))
@@ -256,6 +261,30 @@ def _coerce_text_block(value):
     return str(value)
 
 
+class AIConfigurationError(ValueError):
+    """明确的鉴权或余额问题。继续在每篇论文里重试只会增加无效请求。"""
+
+    def __init__(self, message, reason="ai_credentials"):
+        self.reason = reason
+        super().__init__(message)
+
+
+def permanent_ai_error(exc):
+    # 模型服务商的普通 429 为临时限流。仅明确的余额/配额耗尽或鉴权失败触发早期提醒。
+    status = getattr(exc, "status_code", None)
+    code = str(getattr(exc, "code", "") or "").lower()
+    message = str(exc).lower()
+    if status == 402 or code == "insufficient_quota" or any(
+            part in message for part in ("insufficient_quota", "insufficient balance", "insufficient credits",
+                                         "billing_hard_limit_reached", "余额不足", "额度已用尽")):
+        return AIConfigurationError("模型服务余额或配额不足", "ai_quota")
+    if status == 401 or code == "invalid_api_key" or any(
+            part in message for part in ("invalid_api_key", "invalid api key", "incorrect api key provided",
+                                         "authentication fails", "api key is invalid")):
+        return AIConfigurationError("模型服务鉴权失败")
+    return None
+
+
 class AIClient:
     def __init__(self, provider=None, model=None):
         requested_provider = provider or AI_PROVIDER
@@ -265,7 +294,7 @@ class AIClient:
         self.model = requested_model
 
         if self.provider not in PROVIDER_CONFIG:
-            raise ValueError(f"不支持的AI提供商: {self.provider}")
+            raise AIConfigurationError(f"不支持的AI提供商: {self.provider}")
 
         self.provider_config = PROVIDER_CONFIG[self.provider]
         self._validate_provider_credentials()
@@ -310,7 +339,7 @@ class AIClient:
                 "或将 AI_MODEL 改为 qwen-plus 等 DashScope 模型并配置 QWEN_API_KEY。"
             )
 
-        raise ValueError(error_message)
+        raise AIConfigurationError(error_message)
 
     def chat_completion(self, messages, thinking_mode=False, **kwargs):
         content, _, _ = self._do_chat_completion(messages, thinking_mode=thinking_mode, **kwargs)
@@ -738,6 +767,9 @@ class AIClient:
                     )
                     return content, usage, response_state
                 except Exception as e:
+                    permanent = permanent_ai_error(e)
+                    if permanent:
+                        raise permanent from e
                     error_msg = str(e).lower()
                     is_rate_limit = any(keyword in error_msg for keyword in ["rate limit", "too many requests", "429"])
                     is_thinking_fallback = (

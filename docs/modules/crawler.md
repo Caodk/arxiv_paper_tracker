@@ -1,22 +1,14 @@
 # crawler 模块
 
-功能：与 arXiv API 交互，获取最近发布/更新的论文条目并封装为 `SimplePaper`。
-
-主要函数：
-
-- `get_recent_papers(categories, max_results=MAX_PAPERS)`
-  - 作用：根据当前日期和星期逻辑构建时间区间，调用 arXiv API 并解析返回的 feed。
-  - 返回：`List[SimplePaper]`。
-
-实现要点：
-
-- 使用 `feedparser` 解析 arXiv 的 XML返回结果；按 `updated` 字段判断是否落在检索区间内。
-
-示例：
+普通日报通过 `get_recent_papers(..., announcement_date=day)` 进入 `announced_papers`。按分类核对公告标题、日期、预期条数及独立 ID，合并交叉列示。Atom API 每次请求最多 100 个 ID，核对集合后按公告次序返回 `AnnouncementPapers`。其 `listing` 保留独立的来源、ID、日期和分类统计。
 
 ```python
+import datetime as dt
 from crawler import get_recent_papers
-papers = get_recent_papers(['math.AP'], max_results=50)
+
+papers = get_recent_papers(["math.NA", "math.AP"], announcement_date=dt.date(2026, 12, 22))
 for p in papers:
     print(p.title, p.get_short_id())
 ```
+
+历史 `--date` 按 `submittedDate` 检索并按首次投稿时间筛选，保留旧的 18:00 UTC 边界。它不用于核验公告。普通日报和历史检索都通过 `arxiv_http.request` 串行访问。公告尚未更新或校验失败时保留待办，不能推断当日为零篇。

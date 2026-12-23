@@ -5,7 +5,7 @@
 重要变量：
 
 - `PAPERS_DIR`, `RESULTS_DIR`：路径对象
-- `CATEGORIES`, `MAX_PAPERS`, `SEARCH_DAYS`：抓取配置
+- `CATEGORIES` 指定数学公告分类，`MAX_PAPERS` 和 `SEARCH_DAYS` 仅用于旧检索路径
 - `PRIORITY_TOPICS`, `SECONDARY_TOPICS`：主题过滤列表
 - `MAX_THREADS`：多线程处理时的最大线程数（默认为 5）
 
@@ -17,6 +17,6 @@
 示例：
 
 ```python
-from config import ai_client
-resp = ai_client.chat_completion(messages=[{"role":"user","content":"Hello"}])
+from config import get_ai_client
+resp = get_ai_client().chat_completion(messages=[{"role":"user","content":"Hello"}])
 ```
