@@ -43,7 +43,8 @@ def test_regular_author_priority_floor_and_cache(watch, initial, expected):
     p = paper("  ALICE   First ", "B. Second")
     author_store.match_authors([p])
     assert p.tracked_authors == ("A. First",) and not p.forced_authors
-    cache.cache_classification(analyzer.classification_key(p), initial, "主题")
+    depth = ("B", "主方法") if initial == 1 else ()
+    cache.cache_classification(analyzer.classification_key(p), initial, "主题", *depth)
     assert analyzer.check_topic_relevance(p)[0] == expected
     # 已有缓存时删除名单仍应立即取消保底。
     watch.write_text("[]", encoding="utf-8")
@@ -61,6 +62,8 @@ def test_forced_author_aliases_exact_names_and_math_scope(watch):
     author_store.match_authors([selected, disabled, unrelated, partial, cross])
     assert selected.tracked_authors == ("A. First", "C. Third")
     assert selected.forced_authors == ("C. Third",)
+    for p in (selected, cross):
+        cache.cache_classification(analyzer.classification_key(p), 1, "主题", "B", "方法")
     assert analyzer.check_topic_relevance(selected)[0] == analyzer.check_topic_relevance(cross)[0] == 1
     assert not any(p.tracked_authors for p in (disabled, unrelated, partial))
     assert author_store.author_label(selected) == "A. First、C. Third（强制一级）"

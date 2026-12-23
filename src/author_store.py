@@ -34,6 +34,8 @@ def validate(authors):
             raise ValueError('aliases 必须是非空姓名字符串组成的数组')
         if not isinstance(author.get('force_priority_1', False), bool):
             raise ValueError('force_priority_1 必须是布尔值')
+        if 'reading_level' in author and (author['reading_level'] != 'A' or not author.get('force_priority_1')):
+            raise ValueError('reading_level 只允许强制一级作者指定 A')
         if not isinstance(author.get('enabled', True), bool) or not isinstance(author.get('notes', ''), str):
             raise ValueError('enabled 必须是布尔值，notes 必须是字符串')
         for name in [author['name'], *aliases]:
@@ -63,11 +65,14 @@ def match_authors(papers, path=None):
     for paper in papers:
         sources = getattr(paper, 'announcement_categories', None) or paper.categories
         hits = {}
+        paper.forced_reading_level = None
         if {'math.NA', 'math.AP'}.intersection(sources):
             for member in paper.authors:
                 item = index.get(normalize(member.name))
                 if item:
                     hits[item['name']] = item.get('force_priority_1', False)
+                    if item.get('reading_level') == 'A':
+                        paper.forced_reading_level = 'A'
         # 只附加命中姓名和规则，私人备注及其他关注者不进入模型请求和报告。
         paper.tracked_authors = tuple(hits)
         paper.forced_authors = tuple(name for name, forced in hits.items() if forced)

@@ -5,6 +5,11 @@ import json
 import logging
 import os
 import re
+from collections import Counter
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import threading
+import time
 from pathlib import Path
 
 import instructor
@@ -269,6 +274,81 @@ class AIConfigurationError(ValueError):
         super().__init__(message)
 
 
+class AITransientError(RuntimeError):
+    """网络或服务故障已用完本轮重试，不再把相同材料换一种格式重发。"""
+
+
+class AIInputTooLarge(RuntimeError):
+    """原请求不适合原样重试，交给 PDF 分段处理。"""
+
+
+class AIImageUnsupported(RuntimeError):
+    """视觉能力不可用时必须保留材料覆盖范围。"""
+
+
+class AIOutputTruncated(ValueError):
+    """不允许把截断的正文当成已经完成的导读。"""
+
+
+# 只记录本次运行的调用开销。进度恢复不会把上一个 runner 的用量重复计入。
+_RUNTIME_LOCK = threading.Lock()
+_METRICS = Counter()
+_COOLDOWNS = {}
+_DEADLINE = None
+
+
+def start_runtime(seconds=None):
+    global _DEADLINE
+    with _RUNTIME_LOCK:
+        _METRICS.clear()
+        _DEADLINE = time.monotonic() + seconds if seconds is not None else None
+
+
+def time_remaining():
+    return float("inf") if _DEADLINE is None else _DEADLINE - time.monotonic()
+
+
+def add_metrics(**counts):
+    with _RUNTIME_LOCK:
+        _METRICS.update(counts)
+
+
+def runtime_metrics():
+    with _RUNTIME_LOCK:
+        return dict(_METRICS)
+
+
+def _retry_seconds(exc):
+    headers = getattr(getattr(exc, "response", None), "headers", None) or getattr(exc, "headers", {}) or {}
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    if not value:
+        return 0
+    try:
+        return max(0, float(value))
+    except (TypeError, ValueError):
+        try:
+            return max(0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+
+def _wait_for_model(key):
+    # 只共享当前服务商和模型的冷却时间，不占用 arXiv 的访问锁。
+    with _RUNTIME_LOCK:
+        delay = _COOLDOWNS.get(key, 0) - time.monotonic()
+    if delay > 0:
+        if delay > min(300, time_remaining()):
+            raise AITransientError("模型仍在冷却，留待补跑")
+        time.sleep(delay)
+
+
+def _check_finish(response):
+    choices = _read_attr_or_key(response, "choices", []) or []
+    if choices and _read_attr_or_key(choices[0], "finish_reason") in {"length", "max_tokens"}:
+        raise AIOutputTruncated("模型输出被截断")
+
+
+
 def permanent_ai_error(exc):
     # 模型服务商的普通 429 为临时限流。仅明确的余额/配额耗尽或鉴权失败触发早期提醒。
     status = getattr(exc, "status_code", None)
@@ -404,7 +484,7 @@ class AIClient:
             if self.thinking_support == "enable_thinking":
                 # Qwen3 系列默认可能启用思考；普通模式必须显式关闭，避免配置与实际请求不一致。
                 config["extra_body"]["enable_thinking"] = False
-            if self.thinking_support == "deepseek_thinking" and self.model.startswith("deepseek-v4"):
+            if self.thinking_support == "deepseek_thinking" and self.model.startswith(("deepseek-v4", "deepseek-flash")):
                 config["extra_body"]["thinking"] = {"type": "disabled"}
             return config
 
@@ -463,6 +543,7 @@ class AIClient:
             "base_url": self.provider_config["base_url"],
             "custom_llm_provider": request_config["litellm_provider"],
             "timeout": AI_REQUEST_TIMEOUT,
+            "num_retries": 0,  # 在同一层统一退避，避免 SDK 重试再乘上业务重试。
             **kwargs,
         }
         if request_config["extra_body"]:
@@ -475,7 +556,7 @@ class AIClient:
 
     def _build_structured_json_messages(self, messages, response_model):
         schema = response_model.model_json_schema()
-        schema_text = json.dumps(schema, ensure_ascii=False)
+        schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
         instruction = (
             "你必须只返回一个可被 JSON.parse 解析的 JSON object, 不要使用 Markdown 代码块, 不要添加解释文字。"
             "JSON 必须严格符合以下 schema, 不得省略必需字段, 不得添加 schema 外字段。\n\n"
@@ -565,6 +646,7 @@ class AIClient:
         return ""
 
     def _parse_structured_response(self, response_model, response):
+        _check_finish(response)
         choices = _read_attr_or_key(response, "choices", []) or []
         if not choices:
             raise ValueError("结构化响应为空")
@@ -703,12 +785,27 @@ class AIClient:
                     raise
                 create_kwargs.pop("response_format", None)
                 response = self.completion_fn(**create_kwargs)
-            result = self._parse_structured_response(response_model, response)
             usage = self._usage_to_dict(_read_attr_or_key(response, "usage"))
+            try:
+                result = self._parse_structured_response(response_model, response)
+            except ValueError:
+                # 不合格响应仍可能计费，重试前也要记下接口实际返回的用量。
+                add_metrics(responses=1, unknown_usage=int(not usage), **usage)
+                raise
             return result, usage, response, "json_schema_prompt"
 
         create_kwargs = self._create_kwargs(messages, request_config, base_kwargs)
-        structured_client = self._get_structured_client(request_config)
+        try:
+            structured_client = self._get_structured_client(request_config)
+        except Exception as exc:
+            # 并发首次加载时 Instructor 的惰性注册表可能暂时缺项。此时还没发出请求，
+            # 直接复用带相同 Pydantic 约束的 JSON 通道，不重复下载论文或等待网络重试。
+            if type(exc).__name__ != "RegistryError" or "not registered" not in str(exc).lower():
+                raise
+            logger.info("结构化模式正在初始化，本请求使用 JSON 通道")
+            return self._do_structured_completion(
+                messages, response_model, request_config, base_kwargs, json_schema_prompt=True,
+            )
         result, raw_response = structured_client.create_with_completion(
             response_model=response_model,
             max_retries=STRUCTURED_MAX_RETRIES,
@@ -726,6 +823,15 @@ class AIClient:
         base_kwargs = dict(kwargs)
         json_schema_prompt = bool(base_kwargs.pop("json_schema_prompt", False))
         requested_config = self.get_analysis_request_config(thinking_mode=thinking_mode)
+        has_images = any(isinstance(m.get("content"), list) and any(
+            isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"]
+        ) for m in messages)
+        if has_images and self.provider == "deepseek" and requested_config["effective_model"].startswith("deepseek-v4-pro"):
+            # Pro 不接受图片。原有 Flash 配置开启思考时仍可使用 Flash 图文思考。
+            if not self.model.startswith(("deepseek-flash", "deepseek-v4-flash")):
+                raise AIImageUnsupported("当前 DeepSeek 模型不支持图片")
+            requested_config["effective_model"] = self.model
+            logger.info("图表请求使用配置的 Flash，保留思考模式设置")
 
         if thinking_mode and not requested_config["thinking_applied"]:
             logger.warning("提供商 %s/%s 当前没有可用的思考模式能力，将使用普通模式", self.provider, self.model)
@@ -736,7 +842,12 @@ class AIClient:
 
         fallback_reason = ""
         for index, request_config in enumerate(request_sequence):
+            key = (self.provider, request_config["effective_model"])
             for attempt in range(max_retries):
+                _wait_for_model(key)
+                timeout = base_kwargs.get("timeout", AI_REQUEST_TIMEOUT)
+                if time_remaining() < timeout:
+                    raise AITransientError("剩余时间不足以安全地开始模型请求，留待补跑")
                 try:
                     create_kwargs = self._create_kwargs(messages, request_config, base_kwargs)
                     if structured:
@@ -747,6 +858,7 @@ class AIClient:
                             base_kwargs,
                             json_schema_prompt=json_schema_prompt,
                         )
+                        _check_finish(raw_response)
                         response_state = self._build_response_state(
                             request_config,
                             raw_response,
@@ -755,10 +867,15 @@ class AIClient:
                         )
                         if structured_mode_override:
                             response_state["structured_output_mode"] = structured_mode_override
+                        add_metrics(responses=1, unknown_usage=int(not usage), **usage)
                         return result, usage, response_state
 
                     response = self.completion_fn(**create_kwargs)
                     content, usage = self._extract_content_and_usage(response)
+                    add_metrics(responses=1, unknown_usage=int(not usage), **usage)
+                    _check_finish(response)
+                    if not content.strip():
+                        raise ValueError("模型返回空白内容")
                     response_state = self._build_response_state(
                         request_config,
                         response,
@@ -766,12 +883,44 @@ class AIClient:
                         fallback_reason=fallback_reason,
                     )
                     return content, usage, response_state
+                except (AIConfigurationError, AITransientError, AIInputTooLarge, AIImageUnsupported, AIOutputTruncated):
+                    raise
                 except Exception as e:
                     permanent = permanent_ai_error(e)
                     if permanent:
                         raise permanent from e
                     error_msg = str(e).lower()
-                    is_rate_limit = any(keyword in error_msg for keyword in ["rate limit", "too many requests", "429"])
+                    status = getattr(e, "status_code", None) or getattr(getattr(e, "response", None), "status_code", None)
+                    if status == 413 or any(k in error_msg for k in (
+                        "context_length_exceeded", "maximum context length", "context window", "context length exceeded",
+                        "too many images", "request too large", "payload too large", "request body too large", "input too long",
+                    )):
+                        raise AIInputTooLarge("模型上下文或请求体超限") from e
+                    if has_images and any(k in error_msg for k in (
+                        "does not support image", "images are not supported", "image input is not supported",
+                        "image_url is not supported", "unsupported image input", "not a multimodal model",
+                    )):
+                        raise AIImageUnsupported("配置的模型不支持图片输入") from e
+                    # 验证错误可能包含原文的 429、500 等数值，不能据此误判为 HTTP 状态。
+                    is_rate_limit = (status == 429 or "rate limit" in error_msg or "too many requests" in error_msg
+                                     or re.search(r"^(?:http\s+|error code:\s*)?429\b", error_msg))
+                    transient = (is_rate_limit or status in {408, 500, 502, 503, 504}
+                                 or isinstance(e, (TimeoutError, ConnectionError))
+                                 or any(k in error_msg for k in ("timeout", "timed out", "connection error",
+                                            "connection reset", "service unavailable", "bad gateway", "gateway timeout"))
+                                 or re.search(r"^(?:http\s+|error code:\s*)?(?:500|502|503|504)\b", error_msg))
+                    if transient:
+                        delay = max(_retry_seconds(e), (5 if is_rate_limit else 0) + backoff_factor ** attempt + random.random())
+                        if is_rate_limit:
+                            with _RUNTIME_LOCK:
+                                _COOLDOWNS[key] = max(_COOLDOWNS.get(key, 0), time.monotonic() + delay)
+                        if attempt + 1 == max_retries or delay > min(300, time_remaining()):
+                            raise AITransientError("模型限流" if is_rate_limit else "模型服务暂时不可用") from e
+                        logger.warning("模型暂时不可用，尝试 %s/%s，等待 %.1f 秒", attempt + 1, max_retries, delay)
+                        add_metrics(retries=1)
+                        if not is_rate_limit:
+                            time.sleep(delay)
+                        continue
                     is_thinking_fallback = (
                         index == 0
                         and request_config["thinking_applied"]
@@ -791,7 +940,7 @@ class AIClient:
                                 "结构化解析失败后，已从异常信息恢复 JSON 结果: provider=%s, model=%s, error=%s",
                                 self.provider,
                                 request_config["effective_model"],
-                                str(e),
+                                type(e).__name__,
                             )
                             return recovered_result, recovered_usage, recovered_state
                         except Exception:
@@ -801,7 +950,7 @@ class AIClient:
                         fallback_reason = str(e)
                         logger.warning(
                             "提供商 %s/%s 不支持当前思考模式配置，将回退到普通模式: %s",
-                            self.provider,
+                            type(e).__name__,
                             request_config["effective_model"],
                             str(e),
                         )
@@ -809,18 +958,17 @@ class AIClient:
 
                     if attempt < max_retries - 1:
                         wait_time = (backoff_factor ** attempt) + random.uniform(0, 1)
-                        if is_rate_limit:
-                            wait_time += 5
+                        add_metrics(retries=1)
                         logger.warning(
                             "AI API调用失败 (尝试 %s/%s): %s。将在 %.1fs 后重试...",
                             attempt + 1,
                             max_retries,
-                            str(e),
+                            type(e).__name__,
                             wait_time,
                         )
                         time.sleep(wait_time)
                     else:
-                        raise Exception(f"AI API调用在 {max_retries} 次尝试后仍然失败 ({self.provider}): {str(e)}")
+                        raise ValueError(f"AI 输出在 {max_retries} 次尝试后仍然无效 ({self.provider})") from e
 
 
 _ai_client_instance = None

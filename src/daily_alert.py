@@ -76,6 +76,18 @@ def summary(issue):
         f"已抓取 {s.get('fetched_papers', 0)}　已分析 {s.get('analyzed_papers', 0)}",
         f"博客 {s.get('blog_status', '待核对')}　邮件 {s.get('email_status', '待核对')}",
     ]
+    stats = s.get("reading_stats") or {}
+    if isinstance(stats, dict) and stats:
+        lines.extend([
+            f"一级 A / B / C　{stats.get('A', 0)} / {stats.get('B', 0)} / {stats.get('C', 0)}　"
+            f"二级 {stats.get('secondary', 0)}　不相关 {stats.get('unrelated', 0)}",
+            f"输入图像页 {stats.get('images', 0)}　表格 {stats.get('tables', 0)}（文本表格 {stats.get('text_tables', 0)}）",
+            f"恢复论文 {stats.get('restored', 0)}　阶段缓存命中 {stats.get('cache_hits', 0)}　"
+            f"本地省去选页或分级 {stats.get('selection_saved', 0)}　免翻译 {stats.get('local_translations', 0)}　模型重试 {stats.get('retries', 0)}",
+            f"分析轮次已报告的 Token　输入 {stats.get('prompt_tokens', '未知')}　"
+            f"输出 {stats.get('completion_tokens', '未知')}　总计 {stats.get('total_tokens', '未知')}　"
+            f"缺少用量的响应 {stats.get('unknown_usage', 0)}",
+        ])
     if s["status"] not in DONE:
         lines.append(f"原因 {reason}")
         if s.get("retry_after"):

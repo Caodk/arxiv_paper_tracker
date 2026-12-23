@@ -74,7 +74,7 @@ class DailyStatus:
 
     def start_listing(self):
         self.update("IN_PROGRESS", stage="announcement", reason="", categories={}, announcement_ready=False,
-                    expected_papers=None, fetched_papers=0, analyzed_papers=0, retry_after=None,
+                    expected_papers=None, fetched_papers=0, analyzed_papers=0, retry_after=None, reading_stats={},
                     report_verified=False, blog_published=False)
 
     def category(self, counts):

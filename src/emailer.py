@@ -11,6 +11,8 @@ from jinja2 import Template
 
 from analyzer import extract_analysis_title, render_analysis_body, pdf_scope
 from author_store import author_label
+from utils import _extract_abstract_translation, _resolve_priority_title
+from translator import _MATH_FRAGMENT_RE
 
 
 def _esc(text):
@@ -74,7 +76,7 @@ def format_email_content(priority_analyses, secondary_analyses, irrelevant_paper
         for i, entry in enumerate(priority_analyses, 1):
             paper, analysis, analysis_meta = _split_priority_entry(entry)
             author_names = [_esc(author.name) for author in paper.authors]
-            chinese_title = extract_analysis_title(analysis, paper.title)
+            chinese_title = _resolve_priority_title(paper.title, analysis, getattr(paper, "abstract_translation", ""))
             analysis_body = render_analysis_body(analysis)
             esc_title = _esc(paper.title)
 
@@ -90,8 +92,11 @@ def format_email_content(priority_analyses, secondary_analyses, irrelevant_paper
             content += f"**类别**: {', '.join(_esc(c) for c in paper.categories)}\n"
             content += f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n"
             content += f"**链接**: {paper.entry_id}\n\n"
+            abstract = _extract_abstract_translation(getattr(paper, "abstract_translation", ""))
+            if abstract:
+                content += f"**摘要翻译**: {_esc(abstract)}\n\n"
             content += _format_analysis_audit_comment(analysis_meta)
-            content += f"{analysis_body}\n\n"
+            content += f"{_esc(analysis_body)}\n\n"
             content += "---\n\n"
 
     # 了解领域论文
@@ -112,7 +117,7 @@ def format_email_content(priority_analyses, secondary_analyses, irrelevant_paper
             content += f"**类别**: {', '.join(_esc(c) for c in paper.categories)}\n"
             content += f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n"
             content += f"**链接**: {paper.entry_id}\n\n"
-            content += f"{translation}\n\n"
+            content += f"**摘要翻译**: {_esc(_extract_abstract_translation(translation))}\n\n"
             content += "---\n\n"
 
     # 不相关论文
@@ -161,14 +166,25 @@ def send_email(content, attachment_path=None, report_date=None):
         body_part = MIMEMultipart('alternative')
         
         # 转换Markdown为HTML，使用更小的字体
-        html_content = content
+        # HTML 替换只处理公式外的正文，保留公式中的星号、链接样式字符串和不等号。
+        formulas = []
+        marker = "ARXIVEMAILMATH"
+        while marker in content:
+            marker += "X"
+
+        def hold(match):
+            formulas.append(match.group())
+            return f"{marker}{len(formulas) - 1}END"
+
+        html_content = _MATH_FRAGMENT_RE.sub(hold, content)
         
         # 转换标题
-        html_content = html_content.replace('## ', '<h1>')
-        html_content = html_content.replace('### 🔥', '<h2><span style="font-size: 16px;">🔥</span>')
-        html_content = html_content.replace('### 📖', '<h2><span style="font-size: 16px;">📖</span>')
-        html_content = html_content.replace('### ', '<h2>')
-        html_content = html_content.replace('#### ', '<h3>')
+        # 一次匹配整行，避免 ## 先吞掉四级小标题的后两个井号。
+        def heading(match):
+            depth = len(match[1]) - 1
+            return f"<h{depth}>{match[2]}</h{depth}>"
+
+        html_content = re.sub(r"^(#{2,4})[ \t]+(.+)$", heading, html_content, flags=re.M)
         
         # 处理加粗文本
         html_content = re.sub(r'\*\*(.*?)\*\*', r'<strong>\1</strong>', html_content)
@@ -198,9 +214,12 @@ def send_email(content, attachment_path=None, report_date=None):
         html_content = html_content.replace('</h3></p>', '</h3>')
         
         # 为翻译内容添加特殊样式
-        html_content = html_content.replace('**中文标题**:', '<strong style="color: #e74c3c; font-size: 14px;">中文标题</strong>:')
-        html_content = html_content.replace('**摘要翻译**:', '<strong style="color: #e74c3c; font-size: 14px;">摘要翻译</strong>:')
-        
+        html_content = html_content.replace('<strong>中文标题</strong>:', '<strong style="color: #e74c3c; font-size: 14px;">中文标题</strong>:')
+        html_content = html_content.replace('<strong>摘要翻译</strong>:', '<strong style="color: #e74c3c; font-size: 14px;">摘要翻译</strong>:')
+        html_content = re.sub(marker + r"(\d+)END", lambda m: (
+            '<span style="white-space:pre-wrap">' + formulas[int(m[1])] + '</span>'
+        ), html_content)
+
         # 创建完整的HTML文档
         final_html = f"""
 <!DOCTYPE html>

@@ -39,7 +39,7 @@ def test_extract_and_render_old_heading_style():
     rendered = render_analysis_body(sample)
     assert "### 1. 研究对象和背景" in rendered
     assert "背景内容" in rendered
-    assert "### 4. 与之前工作的比较" in rendered
+    assert "### 4. 与经典方法的比较及数值实验" in rendered and "比较内容" in rendered
 
 
 def test_extract_and_render_plain_title_style():
@@ -84,7 +84,7 @@ def test_render_structured_analysis_markdown():
     rendered = render_structured_analysis_markdown(structured)
     assert rendered.startswith("# 中文标题")
     assert "### 1. 研究对象和背景" in rendered
-    assert "### 4. 与之前工作的比较" in rendered
+    assert "### 4. 与经典方法的比较及数值实验" in rendered
     assert "比较段落" in rendered
 
 

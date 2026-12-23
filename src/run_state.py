@@ -8,11 +8,12 @@ import re
 
 import arxiv_http
 import config
-from analyzer import ANALYSIS_SCHEMA_VERSION, classification_key, valid_analysis
+from analyzer import ANALYSIS_SCHEMA_VERSION, classification_key, valid_analysis, valid_reading_meta
 from announcements import BEIJING, merged_manifest, short_id, verify
 from daily_status import blog_path, receipt
 from cache import atomic_json, fingerprint, public_analysis_meta
-from translator import TRANSLATION_SCHEMA_VERSION, valid_translation
+from translator import TRANSLATION_SCHEMA_VERSION, consistent_math, translation_key
+from pdf_reader import READING_PROTOCOL
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +28,11 @@ def usable_result(result):
         return False
     if level == 1:
         return (valid_analysis(data[1])
-                and valid_translation(getattr(paper, "abstract_translation", "")))
+                and consistent_math(getattr(paper, "abstract_translation", ""), paper))
     if level == 2:
-        return valid_translation(data[1])
+        return consistent_math(data[1], paper)
     return (level == 0 and not getattr(paper, "tracked_authors", ())
-            and bool(data[1]) and valid_translation(data[2], title_only=True))
+            and bool(data[1]) and consistent_math(data[2], paper, title_only=True))
 
 
 def verify_report(text, listing):
@@ -119,11 +120,12 @@ def recover_delivery(journal, categories):
 
 class DailyProgress(Delivery):
     def __init__(self, papers, max_pages, thinking):
+        self.auto_reading = max_pages == "auto"
         self.listing = papers.listing
         self.keys = {}
         # 更改页数、思考设置或研究兴趣时不能用旧进度绕过缓存失效。
         options = [
-            ANALYSIS_SCHEMA_VERSION, TRANSLATION_SCHEMA_VERSION, max_pages,
+            ANALYSIS_SCHEMA_VERSION, TRANSLATION_SCHEMA_VERSION, READING_PROTOCOL, max_pages,
             config.ANALYSIS_THINKING_MODE if thinking is None else thinking,
             config.ANALYSIS_THINKING_MODEL, config.ANALYSIS_THINKING_EFFORT,
             config.ANALYSIS_THINKING_BUDGET, config.ANALYSIS_CLEANUP_ENABLED,
@@ -133,7 +135,8 @@ class DailyProgress(Delivery):
         for paper in papers:
             self.keys[paper.get_short_id()] = fingerprint(
                 options, classification_key(paper), paper.tracked_authors, paper.forced_authors,
-                paper.announcement_categories,
+                paper.announcement_categories, getattr(paper, "forced_reading_level", None),
+                translation_key(paper),
             )
         super().__init__(self.listing["date"], fingerprint(self.listing["sha256"], self.keys))
 
@@ -148,6 +151,7 @@ class DailyProgress(Delivery):
         obj = {"id": paper.get_short_id(), "level": level, "text": data[1]}
         if level == 1:
             obj["translation"] = paper.abstract_translation
+            obj["reading_level"] = getattr(paper, "reading_level", None)
             # 原始异常可能带有第三方请求内容，恢复成品不需要它们。
             obj["meta"] = public_analysis_meta(data[3])
         elif level == 0:
@@ -165,6 +169,10 @@ class DailyProgress(Delivery):
                 raise ValueError("论文进度校验失败")
             level, text = obj["level"], obj["text"]
             if level == 1:
+                depth = obj.get("reading_level")
+                if self.auto_reading != (depth is not None) or not valid_reading_meta(obj["meta"], depth):
+                    raise ValueError("阅读等级或实读范围不匹配")
+                paper.reading_level = depth
                 paper.abstract_translation = obj["translation"]
                 data = (paper, text, None, obj["meta"])
             elif level == 2:

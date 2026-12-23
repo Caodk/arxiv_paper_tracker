@@ -8,7 +8,7 @@
 
 - 默认按 `math.NA` 和 `math.AP` 官方公告日取 ID，合并交叉列示，再按每批 100 篇获取元数据
 - 用 AI 做主题分类：重点关注、了解领域、不相关
-- 对重点论文提取指定范围的 PDF 并生成中文导读，默认前 10 页，按实际读到的页码标注
+- 公告日报的一级论文按 A 全文、B 智能选页、C 前 10 页阅读，生成四节中文导读并标注实读范围。详见[分级阅读、图表和离线核对](docs/READING.md)
 - 对次重点论文生成标题和摘要翻译
 - 完整分析优先走 `LiteLLM + Instructor + Pydantic` 的结构化输出
 - 可选启用 reasoning/thinking 模式，并在不支持时自动回退
@@ -128,7 +128,7 @@ ANALYSIS_REQUEST_TIMEOUT=600
 
 公告模式处理两个分类的完整并集。`MAX_PAPERS` 仅限制兼容检索，`SEARCH_DAYS` 仅供旧自动窗口使用。新增或删除名单无需更新主题词。`MAX_THREADS` 控制 AI 任务并发，arXiv 请求统一串行。
 
-`AI_REQUEST_TIMEOUT` 用于分类和翻译等普通请求；`ANALYSIS_REQUEST_TIMEOUT` 只用于完整 PDF 分析的结构化主路径及其文本回退路径。
+`AI_REQUEST_TIMEOUT` 用于分类、选页和翻译等普通请求。`ANALYSIS_REQUEST_TIMEOUT` 用于论文导读、分段证据提取及导读的文本回退。
 
 ### 邮件配置
 
@@ -212,6 +212,12 @@ python src/main.py --arxiv 2401.12345 -p all --thinking
 ```
 
 ### 本地 PDF 分析
+
+单篇分析保留默认前 10 页。以下第一条命令只在本地核对页码和图表候选，不调用模型。
+
+```bash
+python scripts/audit_reading.py --pdf ./papers/some_paper.pdf
+```
 
 ```bash
 python src/main.py --pdf ./papers/some_paper.pdf

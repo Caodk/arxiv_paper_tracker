@@ -203,16 +203,24 @@ def get_cached_papers_list(date_key: str) -> Optional[list]:
     return get_cache("papers", date_key)
 
 
-def cache_classification(arxiv_id: str, priority: int, reason: str) -> bool:
+def cache_classification(arxiv_id: str, priority: int, reason: str, reading_level=None, reading_reason=None) -> bool:
     """缓存论文分类结果"""
-    return set_cache("classification", arxiv_id, {"priority": priority, "reason": reason})
+    return set_cache("classification", arxiv_id, {
+        "priority": priority, "reason": reason, "reading_level": reading_level, "reading_reason": reading_reason,
+    })
 
 
 def get_cached_classification(arxiv_id: str) -> Optional[tuple]:
     """获取缓存的分类结果，返回 (priority, reason) 或 None"""
     data = get_cache("classification", arxiv_id)
-    if isinstance(data, dict) and data.get("priority") in (0, 1, 2) and data.get("reason"):
-        return (data["priority"], data["reason"])
+    if (isinstance(data, dict) and type(data.get("priority")) is int and data["priority"] in (0, 1, 2)
+            and isinstance(data.get("reason"), str) and data["reason"].strip()):
+        level, why = data.get("reading_level"), data.get("reading_reason")
+        if data["priority"] == 1:
+            if level in ("A", "B", "C") and isinstance(why, str) and why.strip():
+                return 1, data["reason"], level, why
+        elif level is None and why is None:
+            return data["priority"], data["reason"]
     return None
 
 
@@ -261,9 +269,12 @@ def build_analysis_cache_key(base_key: str, request_state: Optional[dict] = None
     cleanup_budget = state.get("cleanup_budget") if cleanup_enabled else None
     cleanup_effort = state.get("cleanup_effort") if cleanup_enabled else ""
     cleanup_budget_part = "" if cleanup_budget is None else str(cleanup_budget)
+    coverage = fingerprint(*(state.get(key) for key in (
+        "reading_level", "reading_protocol", "page_plan", "visual_mode", "glossary_id",
+    )))
     return (
         f"{base_key}|{provider}|{model}|thinking={thinking_applied}|budget={budget_part}|"
-        f"pages={state.get('max_pages', 10)}|input={state.get('input_fingerprint', '')}|"
+        f"coverage={coverage}|pages={state.get('max_pages', 10)}|input={state.get('input_fingerprint', '')}|"
         f"effort={effort}|schema={schema_version}|structured={structured_mode}|"
         f"cleanup_requested={bool(state.get('cleanup_requested'))}|cleanup={cleanup_state}|cleanup_provider={cleanup_provider or 'none'}|"
         f"cleanup_model={cleanup_model or 'none'}|cleanup_thinking={cleanup_thinking}|"

@@ -2,6 +2,7 @@
 
 import datetime
 import logging
+import json
 import random
 import re
 import time
@@ -184,7 +185,7 @@ def write_single_analysis(
 
     with open(md_file, "w", encoding="utf-8") as f:
         f.write("---\n")
-        f.write(f"title: \"{chinese_title if chinese_title else title}\"\n")
+        f.write(f"title: {json.dumps(chinese_title or title, ensure_ascii=False)}\n")
         f.write(f"date: {datetime_str}\n")
         f.write(f"description: {', '.join(author_names)}\n")
         f.write(f"ai_model: {AI_MODEL}\n")
@@ -235,7 +236,7 @@ def write_pdf_analysis(
 
     with open(md_file, "w", encoding="utf-8") as f:
         f.write("---\n")
-        f.write(f"title: \"{chinese_title}\"\n")
+        f.write(f"title: {json.dumps(chinese_title, ensure_ascii=False)}\n")
         f.write(f"date: {datetime_str}\n")
         f.write("source: local_pdf\n")
         f.write(f"pdf_file: {pdf_path.name}\n")
@@ -364,7 +365,7 @@ def write_to_conclusion(priority_analyses, secondary_analyses, irrelevant_papers
                 f.write(f"**首次投稿日**: {paper.published.strftime('%Y-%m-%d')}\n\n")
                 f.write(f"**arXiv ID**: {paper.get_short_id()}\n\n")
                 f.write(f"**链接**: {paper.entry_id}\n\n")
-                f.write(f"### 摘要翻译\n\n{translation}\n\n")
+                f.write(f"### 摘要翻译\n\n{_extract_abstract_translation(translation)}\n\n")
                 f.write("---\n\n")
 
         if irrelevant_papers:

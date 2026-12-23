@@ -127,8 +127,10 @@ def test_fallback_analysis_prompt_keeps_full_quality_requirements():
 
         assert analyzer.ANALYSIS_CONTENT_REQUIREMENTS in prompt
         assert "独立 Markdown 引用块" in prompt
-        assert "#### a) 核心分析学工具" in prompt
-        assert "#### b) 技术性难题的解决技巧" in prompt
+        assert "#### a) 核心方法与数学构造" in prompt
+        assert "#### b) 数值离散与算法实现" in prompt
+        assert "关键理论技术与证明思路" in prompt and "本项可选" in prompt
+        assert "数值结果与实际计算效果" in prompt and "约 2000 字" not in prompt
         assert "6000–8000" in prompt
         assert "pdf text" in prompt
 

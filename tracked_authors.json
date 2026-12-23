@@ -1,1 +1,135 @@
-[]
+[
+  {
+    "name": "Daniele Boffi",
+    "aliases": ["D. Boffi"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "混合有限元的谱逼近、离散紧性与 Maxwell 节点元"
+  },
+  {
+    "name": "Douglas N. Arnold",
+    "aliases": ["Douglas Arnold", "D. N. Arnold"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "有限元外微分（FEEC）、Hilbert 复形与局部可交换投影"
+  },
+  {
+    "name": "Ralf Hiptmair",
+    "aliases": ["R. Hiptmair"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "计算电磁学中的离散 de Rham 复形、棱元与离散紧性"
+  },
+  {
+    "name": "Richard S. Falk",
+    "aliases": ["R. S. Falk", "Richard Falk"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "FEEC、局部上链投影与保空间的泡变换"
+  },
+  {
+    "name": "Ragnar Winther",
+    "aliases": ["R. Winther"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "FEEC、Falk–Winther 局部投影与高阶有限元的稳定分解"
+  },
+  {
+    "name": "Jens Markus Melenk",
+    "aliases": ["Jens M. Melenk", "J. M. Melenk"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "阻抗与透明边界条件下的波数显式 hp 估计"
+  },
+  {
+    "name": "Daniel Peterseim",
+    "aliases": ["D. Peterseim"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "LOD 与超局部化的基础理论、Helmholtz 污染误差"
+  },
+  {
+    "name": "Axel Målqvist",
+    "aliases": ["Axel Malqvist", "A. Målqvist", "A. Malqvist"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "LOD 奠基工作、高对比度局部化"
+  },
+  {
+    "name": "Patrick Henning",
+    "aliases": ["P. Henning"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "LOD 边界校正、H(curl) 及 H(div) 空间中的数值均匀化"
+  },
+  {
+    "name": "Barbara Verfürth",
+    "aliases": ["Barbara Verfuerth", "Barbara Verfurth", "B. Verfürth", "B. Verfuerth", "B. Verfurth"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "不定 H(curl) 均匀化、高对比度波散射"
+  },
+  {
+    "name": "Thomas Y. Hou",
+    "aliases": ["Thomas Yizhao Hou", "T. Y. Hou", "Thomas Hou"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "经典 MsFEM 与非均匀 Helmholtz 的多尺度边基"
+  },
+  {
+    "name": "Yalchin Efendiev",
+    "aliases": ["Y. Efendiev"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "GMsFEM、CEM 和多连续体粗空间"
+  },
+  {
+    "name": "Eric T. Chung",
+    "aliases": ["Eric Chung", "Eric Tsz Shun Chung", "Tsz Shun Eric Chung", "E. T. Chung"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "CEM-GMsFEM、高对比 Helmholtz 和 Maxwell 阻抗边界"
+  },
+  {
+    "name": "Chupeng Ma",
+    "aliases": ["马楚鹏", "Ma Chupeng", "MaChupeng"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "马楚鹏 · 大湾区大学 · 局部调和逼近与超局部化、H(curl) 谱降阶"
+  },
+  {
+    "name": "Uday Banerjee",
+    "aliases": ["U. Banerjee"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "SGFEM 的基础构造、界面稳定性与迭代方法"
+  },
+  {
+    "name": "Qinghui Zhang",
+    "aliases": ["张庆辉", "Zhang Qinghui", "ZhangQinghui"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "张庆辉 · 哈尔滨工业大学（深圳） · 二阶 SGFEM 界面富集、凝聚型 GFEM"
+  },
+  {
+    "name": "Quanling Deng",
+    "aliases": ["邓权灵", "Deng Quanling", "DengQuanling"],
+    "enabled": true,
+    "force_priority_1": true,
+    "notes": "邓权灵 · 清华大学丘成桐数学科学中心 · 高阶 SGFEM、间断解的界面富集与二维 HoSGFEM"
+  },
+  {
+    "name": "Yuwen Li",
+    "aliases": ["李雨文", "Li Yuwen", "LiYuwen"],
+    "enabled": true,
+    "force_priority_1": false,
+    "notes": "李雨文 · 浙江大学 · Helmholtz 自适应富集、核相容后验估计与 FEEC"
+  },
+  {
+    "name": "Huangxin Chen",
+    "aliases": ["陈黄鑫", "Chen Huangxin", "ChenHuangxin"],
+    "enabled": true,
+    "force_priority_1": false,
+    "notes": "陈黄鑫 · 厦门大学 · 高波数 Maxwell 与 Helmholtz 的 HDG 和 LOD 方法"
+  }
+]

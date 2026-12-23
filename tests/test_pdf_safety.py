@@ -123,7 +123,7 @@ def test_resume_only_failed_translation_without_pdf_or_another_analysis(tmp_path
     monkeypatch.setattr(main.time, "sleep", lambda _: None)
     paper = SimpleNamespace(title="PDE", summary="Boundary value problem", authors=[],
                             categories=["math.NA"], published="2026-12-11",
-                            get_short_id=lambda: "2612.12345v1", forced_authors=["A. First"])
+                            get_short_id=lambda: "2612.12345v1", forced_reading_level="A", forced_authors=["A. First"])
     original = tmp_path / "paper.pdf"
     pdf(original)
     download = Mock(return_value=original)

@@ -29,6 +29,9 @@ class SimplePaper:
         self.summary = entry.summary
         self.comment = getattr(entry, "arxiv_comment", None) or getattr(entry, "comment", None) or getattr(entry, "comments", None) or ""
         self.arxiv_comment = self.comment
+        self.reading_level = None
+        self.reading_reason = None
+        self.forced_reading_level = None
 
     def get_short_id(self):
         return versioned_id(self.entry_id)

@@ -21,7 +21,8 @@ from cache import public_analysis_meta
 from run_state import DailyProgress, recover_delivery, usable_result
 
 from config import (
-    AIConfigurationError, CATEGORIES, MAX_PAPERS, PAPERS_DIR,
+    AIConfigurationError, AITransientError, CATEGORIES, MAX_PAPERS, PAPERS_DIR,
+    AI_REQUEST_TIMEOUT, ANALYSIS_REQUEST_TIMEOUT, add_metrics, start_runtime, time_remaining, runtime_metrics,
     PRIORITY_ANALYSIS_DELAY, SECONDARY_ANALYSIS_DELAY,
     PRIORITY_TOPICS, SECONDARY_TOPICS, MAX_THREADS,
     LOG_LEVEL, LOG_DIR, LOG_FILE, LOG_MAX_BYTES, LOG_BACKUP_COUNT
@@ -57,7 +58,7 @@ def configure_logging():
         handlers=handlers
     )
 
-def process_single_paper_task(paper, index, total, thinking_mode=None, *, max_pages=10):
+def process_single_paper_task(paper, index, total, thinking_mode=None, *, max_pages="auto"):
     """处理单篇论文的任务函数，用于多线程"""
     pdf_path = None
     try:
@@ -65,15 +66,26 @@ def process_single_paper_task(paper, index, total, thinking_mode=None, *, max_pa
         
         logger.info(f"正在处理论文 {index}/{total}: {paper.title}")
         
-        priority, reason = check_topic_relevance(paper)
+        if max_pages != "auto" and getattr(paper, "forced_authors", ()):
+            # 手动指定页数且作者已锁定一级，此时没有需要模型再判断的内容。
+            priority, reason = 1, "特别关注作者，手动指定页数"
+            add_metrics(selection_saved=1)
+        else:
+            priority, reason = check_topic_relevance(paper)
+        if max_pages != "auto":
+            # 分类建议不能覆盖用户指定的阅读范围，补跑也要和实际读取方式一致。
+            paper.reading_level = paper.reading_reason = None
         paper.classification_reason = reason
         if priority == 1:
-            logger.info(f"重点关注论文: {paper.title} ({reason})")
+            logger.info("重点关注论文 1%s: %s (%s)", getattr(paper, "reading_level", "") or "", paper.title, reason)
             
             cached = cached_paper_analysis(paper, max_pages, thinking_mode)
             if cached is not None:
                 analysis, _, analysis_meta = cached
             else:
+                if time_remaining() < ANALYSIS_REQUEST_TIMEOUT:
+                    logger.warning("剩余时间不足以开始长篇导读，保留分类结果")
+                    return -1, None
                 pdf_path = download_paper(paper, PAPERS_DIR)
                 if not pdf_path:
                     raise RuntimeError("一级 PDF 下载失败，保留原级别等待补跑")
@@ -104,7 +116,7 @@ def process_single_paper_task(paper, index, total, thinking_mode=None, *, max_pa
             time.sleep(SECONDARY_ANALYSIS_DELAY)
             title_translation = translate_abstract_with_deepseek(paper, translate_title_only=True)
             return 0, (paper, reason, title_translation)
-    except (RateLimited, AIConfigurationError):
+    except (RateLimited, AIConfigurationError, AITransientError):
         if pdf_path:
             delete_pdf(pdf_path)
         raise
@@ -206,8 +218,8 @@ def main():
                        help='通过 arXiv ID 分析论文，例如 2401.12345')
     parser.add_argument('--pdf', type=str, 
                        help='直接分析本地 PDF 文件路径')
-    parser.add_argument('-p', '--pages', type=str, default='10', 
-                       help='最大PDF提取页数，数字或 all（全部页），默认 10')
+    parser.add_argument('-p', '--pages', type=str, default=None,
+                        help='最大PDF提取页数，数字或 all（全部页），默认日报自动分级、单篇前 10 页')
     
     # 兼容旧参数
     parser.add_argument('--single', type=str, 
@@ -236,6 +248,8 @@ def main():
     parser.set_defaults(thinking=None)
     
     args = parser.parse_args()
+    # Actions 的分析步骤限时 48 分钟，保留余量写进度。在本地不施加时限。
+    start_runtime(47 * 60 if os.getenv("TRACKER_SLOT") and os.getenv("GITHUB_ACTIONS") else None)
 
     # 缓存管理命令
     if args.cache_stats:
@@ -258,7 +272,9 @@ def main():
         return
 
     # 解析 pages 参数
-    if args.pages.lower() == 'all':
+    if args.pages is None:
+        max_pages = 10 if (args.arxiv or args.single or args.pdf or args.date) else "auto"
+    elif args.pages.lower() == 'all':
         max_pages = None
     else:
         try:
@@ -336,6 +352,19 @@ def main():
         raise
 
 
+def _reading_summary(groups, restored):
+    priority, secondary, others = groups
+    stats = runtime_metrics()
+    stats.update(restored=restored, secondary=len(secondary), unrelated=len(others))
+    for level in "ABC":
+        stats[level] = sum(getattr(row[0], "reading_level", None) == level for row in priority)
+    metadata = [row[3] for row in priority if len(row) > 3 and isinstance(row[3], dict)]
+    stats["images"] = sum(len(meta.get("image_pages", [])) for meta in metadata)
+    stats["tables"] = sum(meta.get("table_count", 0) for meta in metadata)
+    stats["text_tables"] = sum(meta.get("text_tables", 0) for meta in metadata)
+    return stats
+
+
 def run_batch(args, day, max_pages, start_time, journal):
     papers = get_recent_papers(CATEGORIES, MAX_PAPERS, target_date=args.date, announcement_date=day,
                                journal=journal)
@@ -385,12 +414,12 @@ def run_batch(args, day, max_pages, start_time, journal):
     executor = ThreadPoolExecutor(max_workers=MAX_THREADS)
     pending = {}
     paper_iter = iter(remaining)
-    worker = process_single_paper_task if max_pages == 10 else partial(process_single_paper_task, max_pages=max_pages)
+    worker = process_single_paper_task if max_pages == "auto" else partial(process_single_paper_task, max_pages=max_pages)
     paused = False
     stop_error = None
 
     def submit_next_paper():
-        if paused:
+        if paused or time_remaining() < AI_REQUEST_TIMEOUT:
             return False
         try:
             index, paper = next(paper_iter)
@@ -436,6 +465,10 @@ def run_batch(args, day, max_pages, start_time, journal):
                 except AIConfigurationError as exc:
                     paused = True
                     stop_error = exc
+                except AITransientError as exc:
+                    # 共享的模型持续限流时，停止提交新请求。已提交任务仍可保存其完成的阶段。
+                    paused = True
+                    logger.warning("暂停本轮模型分析，未完成论文留待补跑 (%s)", exc)
                 except RateLimited as exc:
                     if stop_error is None:
                         stop_error = exc
@@ -459,7 +492,10 @@ def run_batch(args, day, max_pages, start_time, journal):
     priority_count = len(priority_analyses)
     secondary_count = len(secondary_analyses)
     irrelevant_count = len(irrelevant_papers)
-    
+    stats = _reading_summary(groups, len(papers) - len(remaining))
+    logger.info("阅读统计 %s", stats)
+    if journal and progress:
+        journal.update(reading_stats=stats)
     logger.info(f"处理完成 - 重点关注: {priority_count}篇, 了解领域: {secondary_count}篇, 不相关: {irrelevant_count}篇")
     
     partial_run = completed_papers != len(papers)
@@ -475,6 +511,8 @@ def run_batch(args, day, max_pages, start_time, journal):
     order = {p.get_short_id(): i for i, p in enumerate(papers)}
     for group in groups:
         group.sort(key=lambda row: order[row[0].get_short_id()])
+    # Python 稳定排序保留每一级内的原始公告顺序，恢复任务与新任务使用同一规则。
+    priority_analyses.sort(key=lambda row: getattr(row[0], "reading_level", None) or "Z")
 
     # 转换数据格式：去掉 pdf_path，保持 (paper, analysis) 格式用于后续处理
     priority_analyses_clean = [(data[0], data[1], data[3] if len(data) > 3 else {}) for data in priority_analyses]

@@ -91,7 +91,8 @@ def test_old_translation_cache_is_not_reused():
     with patch("translator.get_cached_translation", return_value=valid) as get_cache, \
          patch("translator.get_ai_client", side_effect=AssertionError("缓存命中不能请求模型")):
         assert translator.translate_abstract_with_deepseek(paper) == valid
-    assert get_cache.call_args.args == ("sqg:translation_v2_verbatim_math",)
+    assert get_cache.call_args.args == (translator.translation_key(paper),)
+    assert get_cache.call_args.args[0] != "sqg:translation_v2_verbatim_math"
 
 def test_invalid_translation_cache_does_not_block_recovery():
     paper = SimpleNamespace(title="SQG", summary="A theorem.", get_short_id=lambda: "sqg")
