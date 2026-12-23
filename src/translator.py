@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections import Counter
 from types import SimpleNamespace
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -48,22 +49,61 @@ def _protect_translation_math(paper, translate_title_only=False):
     return protected, fragments
 
 
+class _MathError(ValueError):
+    """仅记录本地核对结果，避免把模型返回的全文写入日志。"""
+
+
+def _math(text, pattern=_MATH_FRAGMENT_RE):
+    return [m.group() for m in pattern.finditer(text)]
+
+
+def _same_math(source, target, pattern=_MATH_FRAGMENT_RE, fragments=None):
+    # 英文的 hp-approximation for L²-projectors 在中文中常先提 L² 投影。
+    # 顺序未变时沿用原判，允许译者拆分长句。换序时只比较同一句内的行内符号。
+    if _math(source, pattern) == _math(target, pattern):
+        return True
+
+    def groups(text):
+        result = []
+        end = 0
+        for match in pattern.finditer(text):
+            key = match.group()
+            formula = fragments[key] if fragments else key
+            if not re.fullmatch(r"(?:\$|\\\()[^$=<>≤≥\n]+(?:\$|\\\))", formula):
+                # 独立方程与文献引用等保留原位，不能把符号从它们的一侧移到另一侧。
+                result.append(key)
+            else:
+                if (not result or isinstance(result[-1], str)
+                        or re.search(r"[。！？!?；;]|\.(?=\s|$)|\n\s*\n", text[end:match.start()])):
+                    result.append(Counter())
+                result[-1][key] += 1
+            end = match.end()
+        return result
+
+    return groups(source) == groups(target)
+
+
 def _restore_translation_math(translation, fragments, protected=None):
     if fragments:
         prefix = next(iter(fragments)).rsplit("_", 1)[0] + "_"
         tokens = re.compile(re.escape(prefix) + r"\d+")
-        if tokens.findall(translation) != list(fragments):
-            raise ValueError("公式占位符数量、编号或顺序异常")
+        # 丢掉或重复占位符意味着原摘要的公式结构已改变，不能静默发布。
+        found = Counter(tokens.findall(translation))
+        if found != Counter(fragments.keys()):
+            missing = [k for k in fragments if k not in found]
+            repeated = [k for k, n in found.items() if n > 1]
+            unknown = [k for k in found if k not in fragments]
+            raise _MathError(f"公式占位符缺失 {missing}，重复 {repeated}，未知编号 {unknown}")
         if protected is not None:
             title, _, abstract = translation.partition("**摘要翻译**:")
-            if (tokens.findall(title) != tokens.findall(protected.title)
-                    or tokens.findall(abstract) != tokens.findall(protected.summary)):
-                raise ValueError("标题和摘要中的公式发生错位")
-    for token, fragment in fragments.items():
-        # 丢掉或重复占位符意味着原摘要的公式结构已改变，不能静默发布。
-        if translation.count(token) != 1:
-            raise ValueError(f"翻译未完整保留公式占位符: {token}")
-        translation = translation.replace(token, fragment)
+            fields = (("标题", protected.title, title), ("摘要", protected.summary, abstract))
+            for field, original, translated in fields:
+                if not _same_math(original, translated, tokens, fragments):
+                    raise _MathError(f"{field}公式错位，原编号 {tokens.findall(original)}，"
+                                     f"译文编号 {tokens.findall(translated)}")
+        elif list(found) != list(fragments):
+            raise _MathError("缺少原句，无法核对公式换序")
+        translation = tokens.sub(lambda match: fragments[match.group()], translation)
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", translation):
         raise ValueError("翻译含非法控制字符")
     return translation
@@ -75,9 +115,8 @@ def _translation_math_instructions(fragments, protected):
     # 仅提供小型符号、范数和函数空间帮助判断术语；长方程继续由程序直接回填。
     context = "\n".join(f"{t} = {v}" for t, v in fragments.items() if len(v) <= 60 and "\n" not in v)
     return (
-        "\n\n【公式保护】每个占位符必须在原句和原字段内逐字符保留一次，保持相对顺序及条件与结论的对应关系。"
-        "禁止移到别的字段、复制、遗漏、拆分、改号或新增占位符。不要将其改为公式或中文。"
-        "程序会逐字符回填，禁止自行纠错或补充公式。"
+        "\n\n【公式保护】每个占位符在原字段、原句内原样保留一次。行内符号可随术语换序，保持条件与结论的对应关系。"
+        "只输出占位符，不另写公式，程序会按编号回填原文。"
         "\n标题占位符 " + " ".join(t for t in fragments if t in protected.title) +
         "\n摘要占位符 " + " ".join(t for t in fragments if t in protected.summary) +
         "\n只读语义对照，仅供理解，输出仍用占位符\n" + context
@@ -223,10 +262,6 @@ def _build_translation_fallback_prompt(paper, translate_title_only=False):
     return f"{prompt}\n只按以下格式输出\n{output}"
 
 
-def _math(text):
-    return [m.group() for m in _MATH_FRAGMENT_RE.finditer(text)]
-
-
 def consistent_math(text, paper, title_only=False):
     # 按字段复核缓存与回填成品，避免模型额外补写一份原公式或产生未知编号。
     if not valid_translation(text, title_only):
@@ -236,8 +271,8 @@ def consistent_math(text, paper, title_only=False):
     tokens = r"_*ARXIV_MATH_\d+"
     return (text.count("**中文标题**:") == 1 and text.count("**摘要翻译**:") == int(not title_only)
             and re.findall(tokens, text) == re.findall(tokens, source)
-            and _math(title) == _math(paper.title)
-            and _math(abstract) == ([] if title_only else _math(paper.summary)))
+            and _same_math(paper.title, title)
+            and _same_math("" if title_only else paper.summary, abstract))
 
 
 def translation_key(paper, title_only=False):
@@ -314,7 +349,8 @@ def translate_abstract_with_deepseek(paper, translate_title_only=False, use_cach
         except (AIConfigurationError, AITransientError):
             raise
         except Exception as structured_error:
-            logger.warning("结构化翻译失败，将回退到普通文本模式: %s", type(structured_error).__name__)
+            reason = structured_error if isinstance(structured_error, _MathError) else type(structured_error).__name__
+            logger.warning("结构化翻译失败，将回退到普通文本模式: %s", reason)
             prompt = _build_translation_fallback_prompt(protected_paper, translate_title_only=translate_title_only)
             prompt += math_instructions
             translation = get_ai_client().chat_completion(
@@ -324,9 +360,8 @@ def translate_abstract_with_deepseek(paper, translate_title_only=False, use_cach
                 ]
             )
             translation = _restore_translation_math(translation, math_fragments, protected_paper)
-
-        if not consistent_math(translation, paper, translate_title_only):
-            raise ValueError("翻译缺少中文标题或完整摘要")
+            if not consistent_math(translation, paper, translate_title_only):
+                raise ValueError("翻译缺少中文标题、完整摘要或公式不一致")
 
         # 提取翻译后的标题用于日志
         translated_title = ""

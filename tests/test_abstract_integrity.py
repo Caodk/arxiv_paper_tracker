@@ -69,6 +69,63 @@ def test_missing_formula_triggers_text_fallback_with_same_protection():
     assert "ARXIV_MATH_0000" in client.chat_completion.call_args.kwargs["messages"][-1]["content"]
 
 
+def test_inline_terms_can_follow_chinese_word_order_and_be_reused(tmp_path, monkeypatch):
+    # 2612.37280v1 的标题与摘要中多次出现 hp，L² 在中文里常提前至「投影算子」之前。
+    import cache
+    from run_state import usable_result
+
+    paper = SimpleNamespace(title="$hp$-error control", get_short_id=lambda: "2612.37280v1",
+                            summary="We prove $hp$-approximation for $L^2$-projectors. This is $hp$-optimal.")
+    client = MagicMock()
+    client.structured_chat_completion_with_usage.return_value = (
+        translator.StructuredAbstractTranslation(
+            chinese_title="ARXIV_MATH_0000 误差控制",
+            abstract_translation="对 ARXIV_MATH_0002 投影算子，证明 ARXIV_MATH_0001 逼近结果。该结果是 ARXIV_MATH_0003 最优的。"
+        ), {}
+    )
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(translator, "get_ai_client", lambda: client)
+    result = translator.translate_abstract_with_deepseek(paper)
+    assert result == "**中文标题**: $hp$ 误差控制\n\n**摘要翻译**: 对 $L^2$ 投影算子，证明 $hp$ 逼近结果。该结果是 $hp$ 最优的。"
+    assert usable_result((2, (paper, result)))
+    assert translator.translate_abstract_with_deepseek(paper) == result
+    client.structured_chat_completion_with_usage.assert_called_once()
+    client.chat_completion.assert_not_called()
+
+
+@pytest.mark.parametrize("source, target", [
+    ("$h$. Then $p$.", "{1}。再取 {0}。"),
+    ("$h$ and $p$.", "{1}。再取 {0}。"),
+    ("$h$. Then $p$.", "{1} 与 {0}。"),
+    (r"$h$ and \cite{lemma}.", "{1} 与 {0}。"),
+    ("$x=0$ and $y=1$.", "{1} 与 {0}。"),
+])
+def test_formula_reordering_cannot_cross_sentences_or_move_equations(source, target):
+    paper = SimpleNamespace(title="Methods", summary=source)
+    protected, parts = translator._protect_translation_math(paper)
+    text = "**中文标题**: 方法\n\n**摘要翻译**: " + target
+    with pytest.raises(ValueError, match="摘要公式错位"):
+        translator._restore_translation_math(text.format(*parts), parts, protected)
+    assert not translator.consistent_math(text.format(*parts.values()), paper)
+
+
+def test_bad_math_diagnostic_and_plain_text_fallback(caplog):
+    paper = SimpleNamespace(title="$h$", summary=r"\(p\) for $L^2$.", get_short_id=lambda: "example")
+    client = MagicMock()
+    client.structured_chat_completion_with_usage.return_value = (
+        translator.StructuredAbstractTranslation(chinese_title="ARXIV_MATH_0000",
+            abstract_translation="不写入日志 ARXIV_MATH_0001 ARXIV_MATH_0001 ARXIV_MATH_9999"), {}
+    )
+    client.chat_completion.return_value = "**中文标题**: ARXIV_MATH_0000\n\n**摘要翻译**: 对 ARXIV_MATH_0002 取 ARXIV_MATH_0001。"
+    with patch("translator.get_ai_client", return_value=client):
+        text = translator.translate_abstract_with_deepseek(paper, use_cache=False)
+    assert text.endswith(r"对 $L^2$ 取 \(p\)。")
+    assert "缺失 ['ARXIV_MATH_0002']" in caplog.text and "重复 ['ARXIV_MATH_0001']" in caplog.text
+    assert "未知编号 ['ARXIV_MATH_9999']" in caplog.text and "不写入日志" not in caplog.text
+    client.structured_chat_completion_with_usage.assert_called_once()
+    client.chat_completion.assert_called_once()
+
+
 @pytest.mark.parametrize("text", ["公式遗漏", "ARXIV_MATH_0000 ARXIV_MATH_0000", "\x05mathbb ARXIV_MATH_0000"])
 def test_rejects_incomplete_or_corrupt_translation(text):
     with pytest.raises(ValueError):
