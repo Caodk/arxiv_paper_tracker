@@ -124,11 +124,14 @@ PRIORITY_ANALYSIS_DELAY=3
 SECONDARY_ANALYSIS_DELAY=2
 AI_REQUEST_TIMEOUT=120
 ANALYSIS_REQUEST_TIMEOUT=600
+ANALYSIS_MAX_TOKENS=65536
 ```
 
 公告模式处理两个分类的完整并集。`MAX_PAPERS` 仅限制兼容检索，`SEARCH_DAYS` 仅供旧自动窗口使用。新增或删除名单无需更新主题词。`MAX_THREADS` 控制 AI 任务并发，arXiv 请求统一串行。
 
 `AI_REQUEST_TIMEOUT` 用于分类、选页和翻译等普通请求。`ANALYSIS_REQUEST_TIMEOUT` 用于论文导读、分段证据提取及导读的文本回退。
+
+`ANALYSIS_MAX_TOKENS` 只调整 DeepSeek 非思考模式下最终导读的输出上限，默认 65,536 个 token。正文仍以 6,000–8,000 个汉字为目标，公式和 JSON 转义也占用输出额度。分类、选页、翻译和分段取证沿用原设置。详见 [DeepSeek 请求参数](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)。
 
 ### 邮件配置
 
@@ -167,6 +170,7 @@ EMAIL_SUBJECT_PREFIX=ArXiv论文分析报告
 - `ANALYSIS_THINKING_MODEL`
 - `ANALYSIS_THINKING_BUDGET`
 - `ANALYSIS_THINKING_EFFORT`
+- `ANALYSIS_MAX_TOKENS`
 - `ANALYSIS_CLEANUP_ENABLED`
 - `ANALYSIS_CLEANUP_PROVIDER`
 - `ANALYSIS_CLEANUP_MODEL`

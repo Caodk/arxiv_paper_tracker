@@ -61,6 +61,7 @@
 |---|---|
 | `ARXIV_CATEGORIES` | 改为 `math.NA,math.AP`，使用英文逗号。也允许只选其中一个 |
 | `AI_PROVIDER`、`AI_MODEL` | 继续用 `deepseek`、`deepseek-v4-flash` |
+| `ANALYSIS_MAX_TOKENS` | 可选，默认 `65536`。只控制 DeepSeek 非思考模式下最终导读的输出上限，日志中可核对 `max_tokens` |
 | `PRIORITY_TOPICS`、`SECONDARY_TOPICS` | 沿用个人设置。留空时使用 [默认主题表](../.env.example)，自动过滤重复与空项 |
 | `MAX_PAPERS`、`SEARCH_DAYS` | 可保留 `150`、`2`。公告按清单全取。前者仅限制旧检索，后者只扩展旧的自动投稿时间窗口 |
 | `REPORT_TARGET_REPOSITORY` | `Caodk/PaperBlog`。留空不推送博客 |

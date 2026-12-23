@@ -245,3 +245,61 @@ def test_account_for_rejected_json_before_retry(monkeypatch):
                                                 json_schema_prompt=True)
     assert config.runtime_metrics()["total_tokens"] == 34
     assert not config._COOLDOWNS
+
+
+@pytest.mark.parametrize("setting,expected", [
+    (None, 65536), ("", 65536), ("bad", 65536), ("0", 65536), ("393217", 65536),
+    ("32768", 32768), ("393216", 393216),
+])
+def test_long_report_token_limit(monkeypatch, setting, expected):
+    if setting is None:
+        monkeypatch.delenv("ANALYSIS_MAX_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("ANALYSIS_MAX_TOKENS", setting)
+    assert config._get_analysis_max_tokens() == expected
+
+
+@pytest.mark.parametrize("mode", ["text", "image", "markdown"])
+@pytest.mark.parametrize("finish", ["stop", "length", "max_tokens"])
+def test_final_report_limit_and_no_retry_on_truncation(monkeypatch, mode, finish):
+    # 在 SDK 边界检查实际参数。截断时不能让 JSON 重试或 Markdown 回退重复发送整篇论文。
+    monkeypatch.setattr(config, "ANALYSIS_MAX_TOKENS", 65536)
+    blocks = analyzer.StructuredPaperAnalysis(
+        chinese_title="误差分析", research_background="背景", main_results="定理",
+        methods_and_tools="方法", comparison_with_previous_work="比较")
+    text = analyzer.render_structured_analysis_markdown(blocks)
+    content = text if mode == "markdown" else blocks.model_dump_json()
+    fake = client(response(content if finish == "stop" else content[:15], finish=finish))
+    if mode == "markdown":
+        fake.structured_chat_completion_with_usage = Mock(side_effect=ValueError("invalid format"))
+    monkeypatch.setattr(analyzer, "get_ai_client", lambda: fake)
+    materials = [pdf_reader.Material(1, "实验", b"png")] if mode == "image" else []
+    args = ("论文", materials, None, "标题", False, fake.get_analysis_request_config(False), False)
+    if finish == "stop":
+        assert analyzer.valid_analysis(analyzer._request_report(*args)[0])
+    else:
+        with pytest.raises(config.AIOutputTruncated):
+            analyzer._request_report(*args)
+    fake.completion_fn.assert_called_once()
+    sent = fake.completion_fn.call_args.kwargs
+    assert sent["max_tokens"] == 65536 and "long_report" not in sent
+    assert sent["extra_body"]["thinking"]["type"] == "disabled"
+    assert config.runtime_metrics()["responses"] == 1
+    assert not config.runtime_metrics().get("retries")
+
+
+def test_output_limit_only_for_deepseek_non_thinking_report(monkeypatch):
+    monkeypatch.setattr(config, "ANALYSIS_MAX_TOKENS", 32768)
+    fake = client(response(), response('{"pages":[1]}'), response(), response())
+    fake.chat_completion([], long_report=True)
+    fake.structured_chat_completion_with_usage([], pdf_reader.PageSelection, json_schema_prompt=True)
+    fake.chat_completion([])
+    fake.chat_completion([], thinking_mode=True, long_report=True)
+    sent = [c.kwargs for c in fake.completion_fn.call_args_list]
+    assert [c.get("max_tokens") for c in sent] == [32768, None, None, None]
+    assert sent[-1]["extra_body"]["thinking"]["type"] == "enabled"
+    monkeypatch.setitem(config.PROVIDER_CONFIG["qwen"], "api_key", "offline-test")
+    other = config.AIClient("qwen", "qwen-test")
+    other.completion_fn = Mock(return_value=response())
+    other.chat_completion([], long_report=True)
+    assert "max_tokens" not in other.completion_fn.call_args.kwargs

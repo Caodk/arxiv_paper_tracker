@@ -32,6 +32,17 @@ def _get_optional_int(name):
         return None
 
 
+def _get_analysis_max_tokens():
+    # DeepSeek 非思考模式默认只输出 8K，长篇导读的公式和 JSON 转义也占用输出额度。
+    limit = _get_optional_int("ANALYSIS_MAX_TOKENS")
+    if limit is None:
+        return 65_536
+    if not 1 <= limit <= 384 * 1024:
+        logger.warning("ANALYSIS_MAX_TOKENS 超出 DeepSeek 支持的范围 1–393216，使用 65536")
+        return 65_536
+    return limit
+
+
 _BOOL_TRUE = {"1", "true", "yes", "on"}
 _BOOL_FALSE = {"0", "false", "no", "off"}
 _BOOL_ALL = _BOOL_TRUE | _BOOL_FALSE
@@ -90,6 +101,7 @@ ANALYSIS_CLEANUP_MODEL = os.getenv("ANALYSIS_CLEANUP_MODEL") or AI_MODEL
 ANALYSIS_CLEANUP_THINKING_MODE = _get_bool_env("ANALYSIS_CLEANUP_THINKING_MODE", "off")
 AI_REQUEST_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "120"))
 ANALYSIS_REQUEST_TIMEOUT = int(os.getenv("ANALYSIS_REQUEST_TIMEOUT", "600"))
+ANALYSIS_MAX_TOKENS = _get_analysis_max_tokens()
 STRUCTURED_MAX_RETRIES = int(os.getenv("STRUCTURED_MAX_RETRIES", "1"))
 SMTP_SERVER = os.getenv("SMTP_SERVER")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "").strip() or "587")
@@ -814,7 +826,8 @@ class AIClient:
         usage = self._usage_to_dict(_read_attr_or_key(raw_response, "usage"))
         return result, usage, raw_response, None
 
-    def _do_chat_completion(self, messages, thinking_mode=False, response_model=None, structured=False, **kwargs):
+    def _do_chat_completion(self, messages, thinking_mode=False, response_model=None, structured=False,
+                            *, long_report=False, **kwargs):
         import random
         import time
 
@@ -843,6 +856,13 @@ class AIClient:
         fallback_reason = ""
         for index, request_config in enumerate(request_sequence):
             key = (self.provider, request_config["effective_model"])
+            # 只给实际关闭思考的 DeepSeek 导读放宽输出。选页、分段、分类和翻译共用此客户端。
+            if (long_report and self.provider == "deepseek"
+                    and request_config["extra_body"].get("thinking", {}).get("type") == "disabled"):
+                base_kwargs["max_tokens"] = ANALYSIS_MAX_TOKENS
+                # 纯文本也复用图文 JSON 通道，在 Instructor 尝试重新解析和重发之前识别截断。
+                json_schema_prompt = True
+                logger.info("DeepSeek 非思考导读 model=%s max_tokens=%d", key[1], ANALYSIS_MAX_TOKENS)
             for attempt in range(max_retries):
                 _wait_for_model(key)
                 timeout = base_kwargs.get("timeout", AI_REQUEST_TIMEOUT)
@@ -883,7 +903,12 @@ class AIClient:
                         fallback_reason=fallback_reason,
                     )
                     return content, usage, response_state
-                except (AIConfigurationError, AITransientError, AIInputTooLarge, AIImageUnsupported, AIOutputTruncated):
+                except AIOutputTruncated:
+                    if long_report:
+                        logger.warning("导读输出被截断 model=%s max_tokens=%s，保留待办，不原样重试",
+                                       key[1], base_kwargs.get("max_tokens", "服务端默认"))
+                    raise
+                except (AIConfigurationError, AITransientError, AIInputTooLarge, AIImageUnsupported):
                     raise
                 except Exception as e:
                     permanent = permanent_ai_error(e)

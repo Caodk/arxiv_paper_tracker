@@ -1129,7 +1129,7 @@ def _request_report(text, materials, paper, title, thinking_mode, request_state,
         # 多模态用现有 JSON 通道，避免纯文本模板把图片块转换为字符串。
         blocks, usage, response = client.structured_chat_completion_with_usage(
             messages=messages, response_model=StructuredPaperAnalysis, thinking_mode=thinking_mode,
-            return_response_state=True, timeout=ANALYSIS_REQUEST_TIMEOUT,
+            return_response_state=True, timeout=ANALYSIS_REQUEST_TIMEOUT, long_report=True,
             json_schema_prompt=any(m.image for m in materials),
         )
         meta = _finalize_analysis_meta({**request_state, **response}, True, False)
@@ -1141,7 +1141,7 @@ def _request_report(text, materials, paper, title, thinking_mode, request_state,
         fallback = _build_fallback_analysis_messages(text, paper=paper, title=title)
         analysis, usage, response = client.chat_completion_with_usage(
             messages=reader.attach_images(fallback, materials), thinking_mode=False,
-            return_response_state=True, timeout=ANALYSIS_REQUEST_TIMEOUT,
+            return_response_state=True, timeout=ANALYSIS_REQUEST_TIMEOUT, long_report=True,
         )
         fallback_title = paper.title if paper is not None else title
         normalized = normalize_analysis_markdown(analysis, extract_analysis_title(analysis, fallback_title))
