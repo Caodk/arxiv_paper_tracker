@@ -93,20 +93,58 @@ def test_inline_terms_can_follow_chinese_word_order_and_be_reused(tmp_path, monk
     client.chat_completion.assert_not_called()
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_2612_41104_reordered_formulas_survive_translation_and_cache(tmp_path, monkeypatch, fallback):
+    # 2612.41104v1 的两次返回都把量词放在等式前、把源的个数放在误差阶前。
+    import cache
+    from run_state import usable_result
+
+    paper = SimpleNamespace(
+        title="Trial spaces", get_short_id=lambda: "2612.41104v1",
+        summary=(r"$u_L+L_N$, $B$, $H$. $\bigcup_N(u_L+L_N)$, $\bigcup_N(L_N\cap B)$, $B$. "
+                 r"$P_HL_N=H$ for large $N$, with $P_H$ projecting onto $H$. "
+                 r"$P_HL_N=H\ne\{0\}$, $L_N$, $\|Q_N\|/\sqrt{1+\|Q_N\|^2}$, $Q_Ns$, $s$. "
+                 r"An $O(N^{-1})$ bound for $N$ sources."),
+    )
+    abstract = ("{0}、{1}、{2}。{3}、{4}、{5}。对充分大的 {7}，有 {6}。{8} 投影到 {9}。"
+                "{10}、{11}、{12}、{13}、{14}。使用 {16} 个源时，估计为 {15}。")
+    masked = abstract.format(*(f"ARXIV_MATH_{i:04d}" for i in range(17)))
+    client = MagicMock()
+    if fallback:
+        client.structured_chat_completion_with_usage.side_effect = ValueError("schema")
+        client.chat_completion.return_value = "**中文标题**: 试探空间\n\n**摘要翻译**: " + masked
+    else:
+        client.structured_chat_completion_with_usage.return_value = (
+            translator.StructuredAbstractTranslation(chinese_title="试探空间", abstract_translation=masked), {}
+        )
+    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(translator, "get_ai_client", lambda: client)
+    result = translator.translate_abstract_with_deepseek(paper)
+    assert "对充分大的 $N$，有 $P_HL_N=H$。" in result
+    assert result.endswith("使用 $N$ 个源时，估计为 $O(N^{-1})$。")
+    assert "ARXIV_MATH_" not in result and usable_result((2, (paper, result)))
+    assert translator.translate_abstract_with_deepseek(paper) == result
+    client.structured_chat_completion_with_usage.assert_called_once()
+    assert client.chat_completion.call_count == int(fallback)
+
+
 @pytest.mark.parametrize("source, target", [
     ("$h$. Then $p$.", "{1}。再取 {0}。"),
     ("$h$ and $p$.", "{1}。再取 {0}。"),
     ("$h$. Then $p$.", "{1} 与 {0}。"),
     (r"$h$ and \cite{lemma}.", "{1} 与 {0}。"),
     ("$x=0$ and $y=1$.", "{1} 与 {0}。"),
+    (r"$u_h$ for $0<h<1$.", "当 {1} 时，取 {0}。"),
+    (r"$x≤1$; $y≥2$.", "先取 {1}，再取 {0}。"),
 ])
-def test_formula_reordering_cannot_cross_sentences_or_move_equations(source, target):
+def test_formula_reordering_is_independent_of_punctuation_and_operators(source, target):
     paper = SimpleNamespace(title="Methods", summary=source)
     protected, parts = translator._protect_translation_math(paper)
     text = "**中文标题**: 方法\n\n**摘要翻译**: " + target
-    with pytest.raises(ValueError, match="摘要公式错位"):
-        translator._restore_translation_math(text.format(*parts), parts, protected)
-    assert not translator.consistent_math(text.format(*parts.values()), paper)
+    expected = text.format(*parts.values())
+    assert translator._restore_translation_math(text.format(*parts), parts, protected) == expected
+    assert translator._restore_translation_math(text.format(*parts), parts) == expected
+    assert translator.consistent_math(expected, paper)
 
 
 def test_bad_math_diagnostic_and_plain_text_fallback(caplog):

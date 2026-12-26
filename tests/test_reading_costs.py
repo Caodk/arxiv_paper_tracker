@@ -161,7 +161,7 @@ def test_wrong_grade_cache_and_invalid_model_result_never_downgrade(paper, monke
     assert paper.reading_level == "C"
 
 
-def test_formula_fields_order_unknown_and_nested_environments(paper):
+def test_formula_fields_counts_unknown_and_nested_environments(paper):
     paper.summary = (r"\begin{align*}u&=\begin{cases}1&x>0\\0&x\le0\end{cases}\end{align*}"
                      r" and \begin{equation} E=h^2\end{equation} with \cite{example}.")
     protected, parts = translator._protect_translation_math(paper)
@@ -170,11 +170,18 @@ def test_formula_fields_order_unknown_and_nested_environments(paper):
     good = f"**中文标题**: {a}\n\n**摘要翻译**: {b}，{c}，{d}"
     restored = translator._restore_translation_math(good, parts, protected)
     assert translator.consistent_math(restored, paper)
+    # 换序后仍按编号回填完整环境，不能把标题和摘要里的公式互换。
+    reordered = f"**中文标题**: {a}\n\n**摘要翻译**: {c}，{b}，{d}"
+    swapped = translator._restore_translation_math(reordered, parts, protected)
+    assert swapped.endswith(f"{parts[c]}，{parts[b]}，{parts[d]}")
+    assert translator.consistent_math(swapped, paper)
     for bad in (good.replace(c, b), good + "ARXIV_MATH_7777", good.replace(b, "").replace(a, a + b),
-                good.replace(b, "XXX").replace(c, b).replace("XXX", c)):
+                f"**中文标题**: {b}\n\n**摘要翻译**: {a}，{c}，{d}"):
         with pytest.raises(ValueError):
             translator._restore_translation_math(bad, parts, protected)
     assert not translator.consistent_math(restored + " $x$", paper)
+    assert not translator.consistent_math(restored.replace(parts[c], parts[b]), paper)
+    assert not translator.consistent_math(f"**中文标题**: {parts[b]}\n\n**摘要翻译**: {parts[a]}，{parts[c]}，{parts[d]}", paper)
 
 
 def test_only_matching_glossary_and_specific_terms(tmp_path, monkeypatch, paper):

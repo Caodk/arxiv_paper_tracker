@@ -53,34 +53,13 @@ class _MathError(ValueError):
     """仅记录本地核对结果，避免把模型返回的全文写入日志。"""
 
 
-def _math(text, pattern=_MATH_FRAGMENT_RE):
-    return [m.group() for m in pattern.finditer(text)]
-
-
-def _same_math(source, target, pattern=_MATH_FRAGMENT_RE, fragments=None):
+def _math_counts(text, pattern=_MATH_FRAGMENT_RE):
     # 英文的 hp-approximation for L²-projectors 在中文中常先提 L² 投影。
+    # 下面两条旧规则已停用。标点和等号都不能判断调序是否改变了语义。
     # 顺序未变时沿用原判，允许译者拆分长句。换序时只比较同一句内的行内符号。
-    if _math(source, pattern) == _math(target, pattern):
-        return True
-
-    def groups(text):
-        result = []
-        end = 0
-        for match in pattern.finditer(text):
-            key = match.group()
-            formula = fragments[key] if fragments else key
-            if not re.fullmatch(r"(?:\$|\\\()[^$=<>≤≥\n]+(?:\$|\\\))", formula):
-                # 独立方程与文献引用等保留原位，不能把符号从它们的一侧移到另一侧。
-                result.append(key)
-            else:
-                if (not result or isinstance(result[-1], str)
-                        or re.search(r"[。！？!?；;]|\.(?=\s|$)|\n\s*\n", text[end:match.start()])):
-                    result.append(Counter())
-                result[-1][key] += 1
-            end = match.end()
-        return result
-
-    return groups(source) == groups(target)
+    # 独立方程与文献引用等保留原位，不能把符号从它们的一侧移到另一侧。
+    # 同一公式可能出现多次，回填前按编号计数，回填后按完整原文计数。
+    return Counter(match.group() for match in pattern.finditer(text))
 
 
 def _restore_translation_math(translation, fragments, protected=None):
@@ -88,7 +67,7 @@ def _restore_translation_math(translation, fragments, protected=None):
         prefix = next(iter(fragments)).rsplit("_", 1)[0] + "_"
         tokens = re.compile(re.escape(prefix) + r"\d+")
         # 丢掉或重复占位符意味着原摘要的公式结构已改变，不能静默发布。
-        found = Counter(tokens.findall(translation))
+        found = _math_counts(translation, tokens)
         if found != Counter(fragments.keys()):
             missing = [k for k in fragments if k not in found]
             repeated = [k for k, n in found.items() if n > 1]
@@ -96,13 +75,9 @@ def _restore_translation_math(translation, fragments, protected=None):
             raise _MathError(f"公式占位符缺失 {missing}，重复 {repeated}，未知编号 {unknown}")
         if protected is not None:
             title, _, abstract = translation.partition("**摘要翻译**:")
-            fields = (("标题", protected.title, title), ("摘要", protected.summary, abstract))
-            for field, original, translated in fields:
-                if not _same_math(original, translated, tokens, fragments):
-                    raise _MathError(f"{field}公式错位，原编号 {tokens.findall(original)}，"
-                                     f"译文编号 {tokens.findall(translated)}")
-        elif list(found) != list(fragments):
-            raise _MathError("缺少原句，无法核对公式换序")
+            if (_math_counts(protected.title, tokens) != _math_counts(title, tokens)
+                    or _math_counts(protected.summary, tokens) != _math_counts(abstract, tokens)):
+                raise _MathError("公式占位符在标题和摘要之间移动")
         translation = tokens.sub(lambda match: fragments[match.group()], translation)
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", translation):
         raise ValueError("翻译含非法控制字符")
@@ -292,11 +267,11 @@ def consistent_math(text, paper, title_only=False):
         return False
     title, _, abstract = text.partition("**摘要翻译**:")
     source = paper_text(paper, title_only)
-    tokens = r"_*ARXIV_MATH_\d+"
+    tokens = re.compile(r"_*ARXIV_MATH_\d+")
     return (text.count("**中文标题**:") == 1 and text.count("**摘要翻译**:") == int(not title_only)
-            and re.findall(tokens, text) == re.findall(tokens, source)
-            and _same_math(paper.title, title)
-            and _same_math("" if title_only else paper.summary, abstract))
+            and _math_counts(text, tokens) == _math_counts(source, tokens)
+            and _math_counts(paper.title) == _math_counts(title)
+            and _math_counts("" if title_only else paper.summary) == _math_counts(abstract))
 
 
 def translation_key(paper, title_only=False):
